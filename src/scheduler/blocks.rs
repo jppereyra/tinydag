@@ -4,6 +4,12 @@
 //! in 13 power-of-two size classes (1, 2, 4, ..., 4096 rows). Each class has its own LIFO
 //! free list; new blocks bump from the start of the task table. Blocks are never split or
 //! merged, so a freed block is only reused by a run of the same class.
+//!
+//! **Known limit (fragmentation):** because blocks never split or merge, freed blocks of
+//! one class cannot serve another. A table whose space is all parked in, say, freed
+//! 1-row blocks fails every 2-row run even though rows are free. That failure is reported
+//! as `Stranded`, not `Capacity`, so the operator sees the cause. Sizing the task table
+//! with headroom avoids it; compaction would need moving live rows and is out of scope.
 
 use std::collections::HashMap;
 
@@ -21,6 +27,10 @@ pub enum BlockError {
     TooBig { nodes: usize },
     #[error("task table full ({cap} rows)")]
     Capacity { cap: u32 },
+    #[error(
+        "no room for a {need}-row block: {free_rows} rows are free but held by other size classes (no split/merge)"
+    )]
+    Stranded { need: u32, free_rows: u32 },
     #[error("no block starts at row {start}")]
     NotLive { start: u32 },
 }
@@ -59,6 +69,8 @@ pub struct BlockAlloc {
     free: [Vec<u32>; CLASSES],
     /// Live blocks by start row, with their class.
     live: HashMap<u32, u8>,
+    /// Rows sitting in free lists, all classes.
+    free_rows: u32,
 }
 
 impl BlockAlloc {
@@ -68,6 +80,7 @@ impl BlockAlloc {
             hwm: 0,
             free: Default::default(),
             live: HashMap::new(),
+            free_rows: 0,
         }
     }
 
@@ -78,11 +91,21 @@ impl BlockAlloc {
     pub fn alloc(&mut self, nodes: usize) -> Result<Block, BlockError> {
         let class = class_of(nodes)?;
         let start = match self.free[class].pop() {
-            Some(start) => start,
+            Some(start) => {
+                self.free_rows -= class_rows(class);
+                start
+            }
             None => {
                 let rows = class_rows(class);
                 if self.cap - self.hwm < rows {
-                    return Err(BlockError::Capacity { cap: self.cap });
+                    return Err(if self.free_rows + (self.cap - self.hwm) >= rows {
+                        BlockError::Stranded {
+                            need: rows,
+                            free_rows: self.free_rows,
+                        }
+                    } else {
+                        BlockError::Capacity { cap: self.cap }
+                    });
                 }
                 self.hwm += rows;
                 self.hwm - rows
@@ -101,6 +124,7 @@ impl BlockAlloc {
             .remove(&start)
             .ok_or(BlockError::NotLive { start })?;
         self.free[class as usize].push(start);
+        self.free_rows += class_rows(class as usize);
         Ok(Block { start, class })
     }
 }
@@ -182,6 +206,33 @@ mod tests {
         a.free(small.start).unwrap();
         assert_eq!(a.free(small.start), Err(BlockError::NotLive { start: 4 }));
         assert_eq!(a.free(1), Err(BlockError::NotLive { start: 1 }));
+    }
+
+    #[test]
+    fn fragmentation_is_reported_as_stranded() {
+        let mut a = BlockAlloc::new(4);
+        let ones: Vec<Block> = (0..4).map(|_| a.alloc(1).unwrap()).collect();
+        for b in &ones {
+            a.free(b.start).unwrap();
+        }
+        assert_eq!(
+            a.alloc(2),
+            Err(BlockError::Stranded {
+                need: 2,
+                free_rows: 4
+            })
+        );
+        assert_eq!(a.alloc(1).unwrap().start, 3, "same class still reuses");
+    }
+
+    #[test]
+    fn really_full_is_capacity() {
+        let mut a = BlockAlloc::new(4);
+        a.alloc(2).unwrap();
+        let one = a.alloc(1).unwrap();
+        a.free(one.start).unwrap();
+        // 1 free row + 1 unbumped row = 2 free, but a 4-row block needs 4.
+        assert_eq!(a.alloc(3), Err(BlockError::Capacity { cap: 4 }));
     }
 
     #[test]
