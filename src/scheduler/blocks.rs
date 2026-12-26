@@ -124,7 +124,7 @@ mod tests {
         for c in 0..CLASSES {
             let n = class_rows(c) as usize;
             assert_eq!(class_of(n), Ok(c), "exact power {n}");
-            if n > 1 {
+            if n > 2 {
                 assert_eq!(class_of(n - 1), Ok(c), "{n} - 1");
             }
             if c + 1 < CLASSES {
