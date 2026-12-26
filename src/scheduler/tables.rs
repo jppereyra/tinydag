@@ -245,7 +245,7 @@ impl Tables {
         for idx in base..base + rows {
             let g = self.generation_of(Table::Task, idx);
             self.bytes_mut(Table::Task, idx).fill(0);
-            let next = g.checked_add(1).unwrap_or(u32::MAX);
+            let next = g.saturating_add(1);
             exhausted |= next == u32::MAX;
             self.set_generation_of(Table::Task, idx, next);
         }
