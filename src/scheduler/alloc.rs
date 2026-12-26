@@ -24,6 +24,8 @@ pub struct SlotAlloc {
     free: Vec<u32>,
     /// Occupancy per slot `< hwm`; catches double free and stale frees.
     live: Vec<bool>,
+    /// Slots taken out of service for good (generation exhausted).
+    retired: u32,
 }
 
 impl SlotAlloc {
@@ -34,6 +36,7 @@ impl SlotAlloc {
             hwm: 0,
             free: Vec::new(),
             live: Vec::new(),
+            retired: 0,
         }
     }
 
@@ -46,7 +49,7 @@ impl SlotAlloc {
     }
 
     pub fn live_count(&self) -> u32 {
-        self.hwm - self.free.len() as u32
+        self.hwm - self.free.len() as u32 - self.retired
     }
 
     pub fn is_live(&self, idx: u32) -> bool {
@@ -65,6 +68,16 @@ impl SlotAlloc {
         };
         self.live[idx as usize] = true;
         Ok(idx)
+    }
+
+    /// Frees a live slot for good: it is never handed out again.
+    pub fn retire(&mut self, idx: u32) -> Result<(), AllocError> {
+        if !self.is_live(idx) {
+            return Err(AllocError::NotLive { idx });
+        }
+        self.live[idx as usize] = false;
+        self.retired += 1;
+        Ok(())
     }
 
     pub fn free(&mut self, idx: u32) -> Result<(), AllocError> {
@@ -137,10 +150,28 @@ mod tests {
     /// Random alloc/free against a simple model (deterministic LCG, no extra deps).
     #[test]
     fn random_ops_match_model() {
-        let cap = 64u32;
+        for seed in [1u64, 7, 0x9e37_79b9_7f4a_7c15, 12_345, u64::MAX] {
+            for cap in [1u32, 2, 64] {
+                random_ops(seed, cap);
+            }
+        }
+    }
+
+    #[test]
+    fn retired_slot_is_never_reused() {
+        let mut a = SlotAlloc::new(2);
+        let i = a.alloc().unwrap();
+        a.retire(i).unwrap();
+        assert_eq!(a.free(i), Err(AllocError::NotLive { idx: i }));
+        assert_eq!(a.alloc(), Ok(1));
+        assert_eq!(a.alloc(), Err(AllocError::Capacity { cap: 2 }));
+        assert_eq!(a.live_count(), 1);
+    }
+
+    fn random_ops(seed: u64, cap: u32) {
         let mut a = SlotAlloc::new(cap);
         let mut model: Vec<u32> = Vec::new();
-        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut s: u64 = seed;
         for _ in 0..20_000 {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let r = (s >> 33) as u32;

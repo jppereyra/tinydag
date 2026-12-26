@@ -4,6 +4,9 @@
 //! never reallocates or remaps. Rows are only reached through `Tables::{pipe,dag,run,ctx,task}`
 //! and their `_mut` twins. A `Handle` is `(idx, generation)`; it resolves only while that
 //! slot is live and still has the same generation, which is bumped on every free.
+//! A freed row is zeroed (its ctx row too, for runs), so a new tenant never sees old data.
+//! Generations never wrap: a slot freed at generation `u32::MAX` is retired for good,
+//! so a stale handle can never match again (no ABA).
 //! `RunCtxRow` is parallel to `RunRow`: same index, no allocator of its own, and the
 //! run's handle reaches it. Task rows are allocated one by one here; size classes come
 //! in slice 3.
@@ -125,10 +128,21 @@ impl Tables {
         if !self.is_current(t, h) {
             return Err(AllocError::NotLive { idx: h.idx });
         }
-        self.allocs[t as usize].free(h.idx)?;
-        let next = h.generation.wrapping_add(1);
-        self.set_generation_of(t, h.idx, next);
-        Ok(())
+        self.bytes_mut(t, h.idx).fill(0);
+        if t == Table::Run {
+            self.bytes_mut(Table::Ctx, h.idx).fill(0);
+        }
+        match h.generation.checked_add(1) {
+            Some(next) => {
+                self.set_generation_of(t, h.idx, next);
+                self.allocs[t as usize].free(h.idx)
+            }
+            None => {
+                // Leave the generation at MAX; the slot is never handed out again.
+                self.set_generation_of(t, h.idx, u32::MAX);
+                self.allocs[t as usize].retire(h.idx)
+            }
+        }
     }
 
     /// True while `h` names a live slot with the same generation.
@@ -296,6 +310,40 @@ mod tests {
         let mut t = Tables::new(caps(1)).unwrap();
         t.alloc(Table::Run).unwrap();
         assert_eq!(t.alloc(Table::Run), Err(AllocError::Capacity { cap: 1 }));
+    }
+
+    #[test]
+    fn reused_rows_start_clean() {
+        let mut t = Tables::new(caps(1)).unwrap();
+        let h = t.alloc(Table::Run).unwrap();
+        t.run_mut(h).unwrap().dag = 9;
+        t.ctx_mut(h).unwrap().params_blob = 9;
+        t.free(Table::Run, h).unwrap();
+        let h2 = t.alloc(Table::Run).unwrap();
+        assert_eq!(h2.idx, h.idx);
+        assert_eq!(t.run(h2).unwrap().dag, 0);
+        assert_eq!(t.run(h2).unwrap().generation, 1);
+        assert_eq!(t.ctx(h2).unwrap().params_blob, 0);
+    }
+
+    #[test]
+    fn slot_at_max_generation_is_retired() {
+        let mut t = Tables::new(caps(2)).unwrap();
+        let h = t.alloc(Table::Pipe).unwrap();
+        t.pipe_mut(h).unwrap().generation = u32::MAX;
+        let h = Handle {
+            idx: h.idx,
+            generation: u32::MAX,
+        };
+        t.free(Table::Pipe, h).unwrap();
+        assert!(t.pipe(h).is_none(), "retired handle must not resolve");
+        assert_eq!(t.free(Table::Pipe, h), Err(AllocError::NotLive { idx: 0 }));
+        assert_eq!(
+            t.alloc(Table::Pipe).unwrap().idx,
+            1,
+            "slot 0 is never reused"
+        );
+        assert_eq!(t.alloc(Table::Pipe), Err(AllocError::Capacity { cap: 2 }));
     }
 
     #[test]
