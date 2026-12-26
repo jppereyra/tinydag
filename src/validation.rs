@@ -221,7 +221,7 @@ fn validate_inner(dag: &DagDef) -> Result<Vec<NodeId>, Vec<ValidationError>> {
     // A node with no predecessors can never have its declared inputs satisfied.
     for node in &dag.nodes {
         if in_degree[node.id.as_str()] == 0 {
-            let inputs: Vec<String> = node.inputs.as_slice().to_vec();
+            let inputs: Vec<String> = node.inputs.to_vec();
             if !inputs.is_empty() {
                 errors.push(ValidationError::InputOnSourceNode {
                     node_id: node.id.clone(),
