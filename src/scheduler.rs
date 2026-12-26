@@ -4,6 +4,7 @@
 //! `trigger()`. Each triggered run executes as an independent tokio task.
 
 pub mod alloc;
+pub mod blocks;
 pub mod region;
 pub mod tables;
 
