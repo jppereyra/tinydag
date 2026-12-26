@@ -8,8 +8,13 @@
 //! Generations never wrap: a slot freed at generation `u32::MAX` is retired for good,
 //! so a stale handle can never match again (no ABA).
 //! `RunCtxRow` is parallel to `RunRow`: same index, no allocator of its own, and the
-//! run's handle reaches it. Task rows are allocated one by one here; size classes come
-//! in slice 3.
+//! run's handle reaches it.
+//!
+//! Task rows come only in blocks, one per run (`blocks.rs` size classes). A run takes its
+//! block with `start_tasks` and gives it back with `free_tasks` (or when the run is freed),
+//! always through the run's handle. Freeing a block zeroes every row and bumps each row's
+//! generation; if any row is at `u32::MAX` the whole block is retired instead. A task
+//! handle is current only while its row sits inside its run's live block.
 #![forbid(unsafe_code)]
 
 use std::io;
@@ -18,7 +23,20 @@ use memmap2::MmapMut;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use super::alloc::{AllocError, SlotAlloc};
-use super::region::{DagSlot, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow};
+use super::blocks::{BlockAlloc, BlockError};
+use super::region::{DagSlot, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TaskError {
+    #[error("run handle is stale")]
+    StaleRun,
+    #[error("run already has a task block")]
+    AlreadyStarted,
+    #[error("run has no task block")]
+    NoBlock,
+    #[error(transparent)]
+    Block(#[from] BlockError),
+}
 
 /// Each table starts on a 64 KiB boundary inside the mapping.
 pub const TABLE_ALIGN: usize = 64 * 1024;
@@ -91,6 +109,8 @@ pub struct Tables {
     offsets: [usize; 5],
     /// The `Ctx` entry has cap 0 and is never used.
     allocs: [SlotAlloc; 5],
+    /// Task rows; the `Task` entry in `allocs` has cap 0 and is never used.
+    blocks: BlockAlloc,
 }
 
 impl Tables {
@@ -103,11 +123,17 @@ impl Tables {
         }
         // map_anon(0) fails on some platforms; keep at least one page.
         let map = MmapMut::map_anon(end.max(TABLE_ALIGN))?;
-        let allocs = TABLES.map(|t| SlotAlloc::new(if t == Table::Ctx { 0 } else { caps.get(t) }));
+        let allocs = TABLES.map(|t| {
+            SlotAlloc::new(match t {
+                Table::Ctx | Table::Task => 0,
+                _ => caps.get(t),
+            })
+        });
         Ok(Self {
             map,
             offsets,
             allocs,
+            blocks: BlockAlloc::new(caps.task),
         })
     }
 
@@ -115,18 +141,33 @@ impl Tables {
         self.offsets[t as usize]
     }
 
-    /// Allocates a row. `Table::Ctx` is not allocatable; it follows `Table::Run`.
+    /// Allocates a row. `Ctx` rows follow runs and `Task` rows come in blocks
+    /// (`start_tasks`), so neither is allocatable here.
     pub fn alloc(&mut self, t: Table) -> Result<Handle, AllocError> {
-        assert_ne!(t, Table::Ctx, "ctx rows follow run rows");
+        assert!(
+            !matches!(t, Table::Ctx | Table::Task),
+            "use the run for ctx/task rows"
+        );
         let idx = self.allocs[t as usize].alloc()?;
         let generation = self.generation_of(t, idx);
+        if t == Table::Run {
+            row_mut::<RunRow>(self.bytes_mut(t, idx)).task_base = NONE_U32;
+        }
         Ok(Handle { idx, generation })
     }
 
     /// Frees a live handle and bumps the slot's generation so the handle goes stale.
+    /// Freeing a run also frees its task block.
     pub fn free(&mut self, t: Table, h: Handle) -> Result<(), AllocError> {
+        assert!(
+            !matches!(t, Table::Ctx | Table::Task),
+            "use the run for ctx/task rows"
+        );
         if !self.is_current(t, h) {
             return Err(AllocError::NotLive { idx: h.idx });
+        }
+        if t == Table::Run && self.task_base(h.idx).is_some() {
+            self.free_tasks(h).expect("current run with a block");
         }
         self.bytes_mut(t, h.idx).fill(0);
         if t == Table::Run {
@@ -147,7 +188,97 @@ impl Tables {
 
     /// True while `h` names a live slot with the same generation.
     pub fn is_current(&self, t: Table, h: Handle) -> bool {
-        self.allocs[t as usize].is_live(h.idx) && self.generation_of(t, h.idx) == h.generation
+        let live = match t {
+            Table::Task => self.task_row_live(h.idx),
+            _ => self.allocs[t as usize].is_live(h.idx),
+        };
+        live && self.generation_of(t, h.idx) == h.generation
+    }
+
+    /// Gives the run a block of `nodes` task rows; returns the first row. Row `i` gets
+    /// `run = run.idx` and `node = i`.
+    pub fn start_tasks(&mut self, run: Handle, nodes: usize) -> Result<u32, TaskError> {
+        if !self.is_current(Table::Run, run) {
+            return Err(TaskError::StaleRun);
+        }
+        if self.task_base(run.idx).is_some() {
+            return Err(TaskError::AlreadyStarted);
+        }
+        let block = self.blocks.alloc(nodes)?;
+        row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx)).task_base = block.start;
+        for i in 0..block.rows() {
+            let r = row_mut::<TaskRow>(self.bytes_mut(Table::Task, block.start + i));
+            r.run = run.idx;
+            r.node = i as u16;
+        }
+        Ok(block.start)
+    }
+
+    /// Handle for task row `node` of `run`, while the run and its block are live.
+    pub fn task_handle(&self, run: Handle, node: u16) -> Option<Handle> {
+        if !self.is_current(Table::Run, run) {
+            return None;
+        }
+        let base = self.task_base(run.idx)?;
+        let rows = self.blocks.rows_at(base)?;
+        (u32::from(node) < rows).then(|| {
+            let idx = base + u32::from(node);
+            Handle {
+                idx,
+                generation: self.generation_of(Table::Task, idx),
+            }
+        })
+    }
+
+    /// Returns the run's task block: zeroes every row and bumps each row's generation
+    /// (or retires the block if any row is at `u32::MAX`).
+    pub fn free_tasks(&mut self, run: Handle) -> Result<(), TaskError> {
+        if !self.is_current(Table::Run, run) {
+            return Err(TaskError::StaleRun);
+        }
+        let base = self.task_base(run.idx).ok_or(TaskError::NoBlock)?;
+        let rows = self
+            .blocks
+            .rows_at(base)
+            .expect("task_base names a live block");
+        let mut exhausted = false;
+        for idx in base..base + rows {
+            let g = self.generation_of(Table::Task, idx);
+            self.bytes_mut(Table::Task, idx).fill(0);
+            let next = g.checked_add(1).unwrap_or(u32::MAX);
+            exhausted |= next == u32::MAX;
+            self.set_generation_of(Table::Task, idx, next);
+        }
+        if exhausted {
+            self.blocks.retire(base)?;
+        } else {
+            self.blocks.free(base)?;
+        }
+        row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx)).task_base = NONE_U32;
+        Ok(())
+    }
+
+    fn task_base(&self, run_idx: u32) -> Option<u32> {
+        let base = row::<RunRow>(self.bytes(Table::Run, run_idx)).task_base;
+        (base != NONE_U32).then_some(base)
+    }
+
+    /// A task row is live while it sits inside its run's live block.
+    fn task_row_live(&self, idx: u32) -> bool {
+        if idx >= self.blocks.cap() {
+            return false;
+        }
+        let run = row::<TaskRow>(self.bytes(Table::Task, idx)).run;
+        if !self.allocs[Table::Run as usize].is_live(run) {
+            return false;
+        }
+        match self.task_base(run) {
+            Some(base) => {
+                let rows = self.blocks.rows_at(base).unwrap_or(0);
+                base <= idx && idx < base + rows
+            }
+            None => false,
+        }
     }
 
     fn bytes(&self, t: Table, idx: u32) -> &[u8] {
@@ -298,11 +429,90 @@ mod tests {
     fn tables_do_not_share_slots() {
         let mut t = Tables::new(caps(2)).unwrap();
         let a = t.alloc(Table::Dag).unwrap();
-        let b = t.alloc(Table::Task).unwrap();
-        t.task_mut(b).unwrap().run = 99;
+        let b = t.alloc(Table::Pipe).unwrap();
+        t.pipe_mut(b).unwrap().dag = 99;
         assert!(t.dag(a).is_some());
         t.free(Table::Dag, a).unwrap();
-        assert_eq!(t.task(b).unwrap().run, 99);
+        assert_eq!(t.pipe(b).unwrap().dag, 99);
+    }
+
+    #[test]
+    fn run_owns_its_task_block() {
+        let mut t = Tables::new(caps(16)).unwrap();
+        let run = t.alloc(Table::Run).unwrap();
+        assert_eq!(t.run(run).unwrap().task_base, NONE_U32);
+        assert_eq!(t.task_handle(run, 0), None);
+        let base = t.start_tasks(run, 3).unwrap();
+        assert_eq!(t.start_tasks(run, 3), Err(TaskError::AlreadyStarted));
+        assert_eq!(t.run(run).unwrap().task_base, base);
+        for n in 0..4u16 {
+            let h = t.task_handle(run, n).unwrap();
+            let row = t.task(h).unwrap();
+            assert_eq!((row.run, row.node), (run.idx, n));
+        }
+        assert_eq!(
+            t.task_handle(run, 4),
+            None,
+            "block of 3 rounds up to 4 rows"
+        );
+    }
+
+    #[test]
+    fn freed_block_rows_are_stale_and_clean_on_reuse() {
+        let mut t = Tables::new(caps(16)).unwrap();
+        let run = t.alloc(Table::Run).unwrap();
+        t.start_tasks(run, 2).unwrap();
+        let h = t.task_handle(run, 1).unwrap();
+        t.task_mut(h).unwrap().retries_used = 7;
+        t.free_tasks(run).unwrap();
+        assert!(t.task(h).is_none());
+        assert_eq!(t.free_tasks(run), Err(TaskError::NoBlock));
+        let base = t.start_tasks(run, 2).unwrap();
+        let h2 = t.task_handle(run, 1).unwrap();
+        assert_eq!(h2.idx, h.idx, "same-class block is reused");
+        assert_eq!(base + 1, h2.idx);
+        assert_eq!(h2.generation, h.generation + 1);
+        assert!(t.task(h).is_none(), "old handle stays stale");
+        assert_eq!(t.task(h2).unwrap().retries_used, 0);
+    }
+
+    #[test]
+    fn freeing_a_run_frees_its_block() {
+        let mut t = Tables::new(Caps {
+            pipe: 1,
+            dag: 1,
+            run: 2,
+            task: 2,
+        })
+        .unwrap();
+        let a = t.alloc(Table::Run).unwrap();
+        t.start_tasks(a, 2).unwrap();
+        let h = t.task_handle(a, 0).unwrap();
+        t.free(Table::Run, a).unwrap();
+        assert!(t.task(h).is_none());
+        assert_eq!(t.start_tasks(a, 1), Err(TaskError::StaleRun));
+        let b = t.alloc(Table::Run).unwrap();
+        assert!(t.start_tasks(b, 2).is_ok(), "the 2-row block came back");
+    }
+
+    #[test]
+    fn block_with_a_row_at_max_generation_is_retired() {
+        let mut t = Tables::new(Caps {
+            pipe: 1,
+            dag: 1,
+            run: 1,
+            task: 2,
+        })
+        .unwrap();
+        let run = t.alloc(Table::Run).unwrap();
+        t.start_tasks(run, 2).unwrap();
+        let h = t.task_handle(run, 1).unwrap();
+        t.task_mut(h).unwrap().generation = u32::MAX - 1;
+        t.free_tasks(run).unwrap();
+        assert_eq!(
+            t.start_tasks(run, 2),
+            Err(TaskError::Block(BlockError::Capacity { cap: 2 }))
+        );
     }
 
     #[test]
@@ -366,16 +576,16 @@ mod tests {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let r = (s >> 33) as usize;
             if r.is_multiple_of(2) || live.is_empty() {
-                if let Ok(h) = t.alloc(Table::Task) {
+                if let Ok(h) = t.alloc(Table::Dag) {
                     live.push(h);
                 }
             } else {
                 let h = live.swap_remove(r % live.len());
-                t.free(Table::Task, h).unwrap();
+                t.free(Table::Dag, h).unwrap();
                 dead.push(h);
             }
-            assert!(live.iter().all(|h| t.task(*h).is_some()));
-            assert!(dead.iter().all(|h| t.task(*h).is_none()));
+            assert!(live.iter().all(|h| t.dag(*h).is_some()));
+            assert!(dead.iter().all(|h| t.dag(*h).is_none()));
         }
     }
 }

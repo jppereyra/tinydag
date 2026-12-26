@@ -84,6 +84,10 @@ impl BlockAlloc {
         }
     }
 
+    pub fn cap(&self) -> u32 {
+        self.cap
+    }
+
     pub fn hwm(&self) -> u32 {
         self.hwm
     }
@@ -116,6 +120,20 @@ impl BlockAlloc {
             start,
             class: class as u8,
         })
+    }
+
+    /// Rows in the live block starting at `start`, if there is one.
+    pub fn rows_at(&self, start: u32) -> Option<u32> {
+        self.live.get(&start).map(|c| class_rows(*c as usize))
+    }
+
+    /// Takes a live block out of service for good: never handed out again.
+    pub fn retire(&mut self, start: u32) -> Result<Block, BlockError> {
+        let class = self
+            .live
+            .remove(&start)
+            .ok_or(BlockError::NotLive { start })?;
+        Ok(Block { start, class })
     }
 
     pub fn free(&mut self, start: u32) -> Result<Block, BlockError> {
@@ -233,6 +251,17 @@ mod tests {
         a.free(one.start).unwrap();
         // 1 free row + 1 unbumped row = 2 free, but a 4-row block needs 4.
         assert_eq!(a.alloc(3), Err(BlockError::Capacity { cap: 4 }));
+    }
+
+    #[test]
+    fn retired_block_is_never_reused() {
+        let mut a = BlockAlloc::new(4);
+        let b = a.alloc(2).unwrap();
+        assert_eq!(a.rows_at(b.start), Some(2));
+        a.retire(b.start).unwrap();
+        assert_eq!(a.rows_at(b.start), None);
+        assert_eq!(a.alloc(2).unwrap().start, 2);
+        assert_eq!(a.alloc(2), Err(BlockError::Capacity { cap: 4 }));
     }
 
     #[test]
