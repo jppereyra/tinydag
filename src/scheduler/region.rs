@@ -2,7 +2,7 @@
 //!
 //! Every mutable piece of scheduler state lives in fixed-size, 64-byte,
 //! pointer-free rows. Rows reference each other by `u32` index plus `u32`
-//! generation; `NONE` marks an empty reference. This slice defines only the
+//! generation; `NONE_U32` / `NONE_U16` mark an empty reference. This slice defines only the
 //! row layouts and the checks that pin them. Mapping, accessors and
 //! allocation come in later slices.
 #![forbid(unsafe_code)]
@@ -11,8 +11,18 @@ use std::mem::{offset_of, size_of};
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-/// Empty index / reference.
-pub const NONE: u32 = u32::MAX;
+/// Sentinel rule: every index field uses the all-ones value of its own width
+/// as "none". Empty `u32` index / reference.
+pub const NONE_U32: u32 = u32::MAX;
+
+/// Empty `u16` node index (e.g. `RunRow::failed_node` when nothing failed).
+pub const NONE_U16: u16 = u16::MAX;
+
+/// Largest task block a run may have (13 power-of-two size classes).
+pub const MAX_NODES_PER_RUN: usize = 4096;
+
+// `NONE_U16` is only safe while no real node index can reach `u16::MAX`.
+const _: () = assert!(MAX_NODES_PER_RUN <= u16::MAX as usize);
 
 /// Every row is exactly one cache line.
 pub const ROW_SIZE: usize = 64;
@@ -113,6 +123,7 @@ pub struct RunRow {
     /// Node counts fit in `u16`: DAGs are capped at 4096 nodes.
     pub remaining: u16,
     pub live: u16,
+    /// `NONE_U16` when no node has failed.
     pub failed_node: u16,
     pub state: RunState,
     pub trigger: Trigger,
@@ -143,7 +154,9 @@ pub struct TaskRow {
     pub run: u32,
     pub generation: u32,
     pub session_nonce: u32,
+    /// Dispatch-to-start gap; `u32` ms caps it at ~49 days, beyond any timeout.
     pub started_delta_ms: u32,
+    /// Wraps at `u32::MAX`; compare with wrapping arithmetic, never `<`.
     pub applied_seq: u32,
     pub deps_left: u16,
     pub node: u16,
@@ -275,5 +288,10 @@ mod tests {
         let task = TaskRow::read_from_bytes(&bytes).unwrap();
         assert_eq!(task.as_bytes(), &bytes);
         assert_eq!(task.state, TaskState::PENDING);
+    }
+
+    #[test]
+    fn none_u16_is_never_a_real_node() {
+        assert!((MAX_NODES_PER_RUN - 1) < NONE_U16 as usize);
     }
 }
