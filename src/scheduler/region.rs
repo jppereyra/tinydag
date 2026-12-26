@@ -238,7 +238,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0x0;
+    const PINNED_LAYOUT_HASH: u64 = 0xbb39_06d0_d492_6132;
 
     #[test]
     fn layout_hash_is_pinned() {
