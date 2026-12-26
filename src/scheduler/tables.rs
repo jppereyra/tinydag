@@ -15,6 +15,8 @@
 //! always through the run's handle. Freeing a block zeroes every row and bumps each row's
 //! generation; if any row is at `u32::MAX` the whole block is retired instead. A task
 //! handle is current only while its row sits inside its run's live block.
+//! Blocks round up to a power of two; the extra padding rows get `node = NONE_U16`
+//! (not a task), never hand out handles, and must be skipped by block walks.
 #![forbid(unsafe_code)]
 
 use std::io;
@@ -24,7 +26,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use super::alloc::{AllocError, SlotAlloc};
 use super::blocks::{BlockAlloc, BlockError};
-use super::region::{DagSlot, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow};
+use super::region::{
+    DagSlot, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TaskError {
@@ -195,8 +199,8 @@ impl Tables {
         live && self.generation_of(t, h.idx) == h.generation
     }
 
-    /// Gives the run a block of `nodes` task rows; returns the first row. Row `i` gets
-    /// `run = run.idx` and `node = i`.
+    /// Gives the run a block for `nodes` tasks; returns the first row. Row `i < nodes`
+    /// gets `run = run.idx` and `node = i`; padding rows get `node = NONE_U16`.
     pub fn start_tasks(&mut self, run: Handle, nodes: usize) -> Result<u32, TaskError> {
         if !self.is_current(Table::Run, run) {
             return Err(TaskError::StaleRun);
@@ -209,7 +213,11 @@ impl Tables {
         for i in 0..block.rows() {
             let r = row_mut::<TaskRow>(self.bytes_mut(Table::Task, block.start + i));
             r.run = run.idx;
-            r.node = i as u16;
+            r.node = if (i as usize) < nodes {
+                i as u16
+            } else {
+                NONE_U16
+            };
         }
         Ok(block.start)
     }
@@ -221,12 +229,14 @@ impl Tables {
         }
         let base = self.task_base(run.idx)?;
         let rows = self.blocks.rows_at(base)?;
-        (u32::from(node) < rows).then(|| {
-            let idx = base + u32::from(node);
-            Handle {
-                idx,
-                generation: self.generation_of(Table::Task, idx),
-            }
+        if node == NONE_U16 || u32::from(node) >= rows {
+            return None;
+        }
+        let idx = base + u32::from(node);
+        // Padding rows carry NONE_U16, so this also bounds by the real node count.
+        (row::<TaskRow>(self.bytes(Table::Task, idx)).node == node).then(|| Handle {
+            idx,
+            generation: self.generation_of(Table::Task, idx),
         })
     }
 
@@ -268,7 +278,11 @@ impl Tables {
         if idx >= self.blocks.cap() {
             return false;
         }
-        let run = row::<TaskRow>(self.bytes(Table::Task, idx)).run;
+        let task = row::<TaskRow>(self.bytes(Table::Task, idx));
+        if task.node == NONE_U16 {
+            return false; // padding row
+        }
+        let run = task.run;
         if !self.allocs[Table::Run as usize].is_live(run) {
             return false;
         }
@@ -445,15 +459,22 @@ mod tests {
         let base = t.start_tasks(run, 3).unwrap();
         assert_eq!(t.start_tasks(run, 3), Err(TaskError::AlreadyStarted));
         assert_eq!(t.run(run).unwrap().task_base, base);
-        for n in 0..4u16 {
+        for n in 0..3u16 {
             let h = t.task_handle(run, n).unwrap();
             let row = t.task(h).unwrap();
             assert_eq!((row.run, row.node), (run.idx, n));
         }
+        assert_eq!(t.task_handle(run, 3), None, "padding row is not a task");
+        assert_eq!(t.task_handle(run, 4), None);
+        assert_eq!(t.task_handle(run, NONE_U16), None);
+        let pad = Handle {
+            idx: base + 3,
+            generation: 0,
+        };
         assert_eq!(
-            t.task_handle(run, 4),
+            t.task(pad).map(|r| r.node),
             None,
-            "block of 3 rounds up to 4 rows"
+            "padding row never resolves"
         );
     }
 
