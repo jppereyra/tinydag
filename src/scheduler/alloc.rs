@@ -144,7 +144,7 @@ mod tests {
         for _ in 0..20_000 {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let r = (s >> 33) as u32;
-            if r % 2 == 0 || model.is_empty() {
+            if r.is_multiple_of(2) || model.is_empty() {
                 match a.alloc() {
                     Ok(i) => {
                         assert!(!model.contains(&i), "handed out a live slot");
