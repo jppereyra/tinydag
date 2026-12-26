@@ -5,6 +5,7 @@
 
 pub mod alloc;
 pub mod region;
+pub mod tables;
 
 use std::sync::Arc;
 
