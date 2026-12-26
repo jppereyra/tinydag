@@ -4,7 +4,9 @@
 //! never reallocates or remaps. Rows are only reached through `Tables::{pipe,dag,run,ctx,task}`
 //! and their `_mut` twins. A `Handle` is `(idx, generation)`; it resolves only while that
 //! slot is live and still has the same generation, which is bumped on every free.
-//! Task rows are allocated one by one here; size classes come in slice 3.
+//! `RunCtxRow` is parallel to `RunRow`: same index, no allocator of its own, and the
+//! run's handle reaches it. Task rows are allocated one by one here; size classes come
+//! in slice 3.
 #![forbid(unsafe_code)]
 
 use std::io;
@@ -18,8 +20,12 @@ use super::region::{DagSlot, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow};
 /// Each table starts on a 64 KiB boundary inside the mapping.
 pub const TABLE_ALIGN: usize = 64 * 1024;
 
+/// Any 64-byte row type.
+pub trait Bytes: FromBytes + IntoBytes + KnownLayout + Immutable {}
+impl<T: FromBytes + IntoBytes + KnownLayout + Immutable> Bytes for T {}
+
 /// A row that carries an occupancy generation.
-pub trait Row: FromBytes + IntoBytes + KnownLayout + Immutable {
+pub trait Row: Bytes {
     fn generation(&self) -> u32;
     fn set_generation(&mut self, g: u32);
 }
@@ -32,7 +38,7 @@ macro_rules! impl_row {
         }
     )*};
 }
-impl_row!(PipelineRow, DagSlot, RunRow, RunCtxRow, TaskRow);
+impl_row!(PipelineRow, DagSlot, RunRow, TaskRow);
 
 /// Reference to a live row. Never leaves the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -46,8 +52,8 @@ pub struct Handle {
 pub struct Caps {
     pub pipe: u32,
     pub dag: u32,
+    /// Also sizes the parallel ctx table.
     pub run: u32,
-    pub ctx: u32,
     pub task: u32,
 }
 
@@ -67,7 +73,7 @@ impl Caps {
             Table::Pipe => self.pipe,
             Table::Dag => self.dag,
             Table::Run => self.run,
-            Table::Ctx => self.ctx,
+            Table::Ctx => self.run,
             Table::Task => self.task,
         }
     }
@@ -80,6 +86,7 @@ fn round_up(n: usize, a: usize) -> usize {
 pub struct Tables {
     map: MmapMut,
     offsets: [usize; 5],
+    /// The `Ctx` entry has cap 0 and is never used.
     allocs: [SlotAlloc; 5],
 }
 
@@ -93,7 +100,7 @@ impl Tables {
         }
         // map_anon(0) fails on some platforms; keep at least one page.
         let map = MmapMut::map_anon(end.max(TABLE_ALIGN))?;
-        let allocs = TABLES.map(|t| SlotAlloc::new(caps.get(t)));
+        let allocs = TABLES.map(|t| SlotAlloc::new(if t == Table::Ctx { 0 } else { caps.get(t) }));
         Ok(Self {
             map,
             offsets,
@@ -105,7 +112,9 @@ impl Tables {
         self.offsets[t as usize]
     }
 
+    /// Allocates a row. `Table::Ctx` is not allocatable; it follows `Table::Run`.
     pub fn alloc(&mut self, t: Table) -> Result<Handle, AllocError> {
+        assert_ne!(t, Table::Ctx, "ctx rows follow run rows");
         let idx = self.allocs[t as usize].alloc()?;
         let generation = self.generation_of(t, idx);
         Ok(Handle { idx, generation })
@@ -143,7 +152,7 @@ impl Tables {
             Table::Pipe => row::<PipelineRow>(self.bytes(t, idx)).generation(),
             Table::Dag => row::<DagSlot>(self.bytes(t, idx)).generation(),
             Table::Run => row::<RunRow>(self.bytes(t, idx)).generation(),
-            Table::Ctx => row::<RunCtxRow>(self.bytes(t, idx)).generation(),
+            Table::Ctx => unreachable!("ctx rows have no generation"),
             Table::Task => row::<TaskRow>(self.bytes(t, idx)).generation(),
         }
     }
@@ -154,29 +163,34 @@ impl Tables {
             Table::Pipe => row_mut::<PipelineRow>(b).set_generation(g),
             Table::Dag => row_mut::<DagSlot>(b).set_generation(g),
             Table::Run => row_mut::<RunRow>(b).set_generation(g),
-            Table::Ctx => row_mut::<RunCtxRow>(b).set_generation(g),
+            Table::Ctx => unreachable!("ctx rows have no generation"),
             Table::Task => row_mut::<TaskRow>(b).set_generation(g),
         }
     }
 
-    fn get<R: Row>(&self, t: Table, h: Handle) -> Option<&R> {
-        self.is_current(t, h)
+    fn get<R: Bytes>(&self, t: Table, h: Handle) -> Option<&R> {
+        self.is_current(owner(t), h)
             .then(|| row::<R>(self.bytes(t, h.idx)))
     }
 
-    fn get_mut<R: Row>(&mut self, t: Table, h: Handle) -> Option<&mut R> {
-        if !self.is_current(t, h) {
+    fn get_mut<R: Bytes>(&mut self, t: Table, h: Handle) -> Option<&mut R> {
+        if !self.is_current(owner(t), h) {
             return None;
         }
         Some(row_mut::<R>(self.bytes_mut(t, h.idx)))
     }
 }
 
-fn row<R: Row>(b: &[u8]) -> &R {
+/// The table whose allocator and generations guard rows of `t`.
+fn owner(t: Table) -> Table {
+    if t == Table::Ctx { Table::Run } else { t }
+}
+
+fn row<R: Bytes>(b: &[u8]) -> &R {
     R::ref_from_bytes(b).expect("row slot is 64 bytes and 64-byte aligned")
 }
 
-fn row_mut<R: Row>(b: &mut [u8]) -> &mut R {
+fn row_mut<R: Bytes>(b: &mut [u8]) -> &mut R {
     R::mut_from_bytes(b).expect("row slot is 64 bytes and 64-byte aligned")
 }
 
@@ -192,7 +206,7 @@ accessors! {
     pipe, pipe_mut, PipelineRow, Table::Pipe;
     dag, dag_mut, DagSlot, Table::Dag;
     run, run_mut, RunRow, Table::Run;
-    ctx, ctx_mut, RunCtxRow, Table::Ctx;
+    ctx, ctx_mut, RunCtxRow, Table::Ctx; // takes the run's handle
     task, task_mut, TaskRow, Table::Task;
 }
 
@@ -205,7 +219,6 @@ mod tests {
             pipe: n,
             dag: n,
             run: n,
-            ctx: n,
             task: n,
         }
     }
@@ -216,8 +229,7 @@ mod tests {
             pipe: 3,
             dag: 2000,
             run: 1,
-            ctx: 0,
-            task: 5,
+            task: 0,
         })
         .unwrap();
         let offs: Vec<usize> = TABLES.iter().map(|x| t.offset(*x)).collect();
@@ -228,7 +240,8 @@ mod tests {
             TABLE_ALIGN + round_up(2000 * ROW_SIZE, TABLE_ALIGN)
         );
         assert_eq!(offs[3], offs[2] + TABLE_ALIGN);
-        assert_eq!(offs[4], offs[3], "an empty table takes no space");
+        assert_eq!(offs[4], offs[3] + TABLE_ALIGN, "ctx is sized like run");
+        assert_eq!(t.map.len(), offs[4], "an empty table takes no space");
     }
 
     #[test]
@@ -281,8 +294,18 @@ mod tests {
     #[test]
     fn cap_is_an_error() {
         let mut t = Tables::new(caps(1)).unwrap();
-        t.alloc(Table::Ctx).unwrap();
-        assert_eq!(t.alloc(Table::Ctx), Err(AllocError::Capacity { cap: 1 }));
+        t.alloc(Table::Run).unwrap();
+        assert_eq!(t.alloc(Table::Run), Err(AllocError::Capacity { cap: 1 }));
+    }
+
+    #[test]
+    fn ctx_follows_the_run_handle() {
+        let mut t = Tables::new(caps(2)).unwrap();
+        let h = t.alloc(Table::Run).unwrap();
+        t.ctx_mut(h).unwrap().params_blob = 5;
+        assert_eq!(t.ctx(h).unwrap().params_blob, 5);
+        t.free(Table::Run, h).unwrap();
+        assert!(t.ctx(h).is_none());
     }
 
     #[test]
