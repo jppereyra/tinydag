@@ -1,0 +1,310 @@
+//! Region tables (design/09 §Hot region, Phase 1 slice 2).
+//!
+//! One anonymous mapping holds every table at a fixed 64 KiB-aligned offset, so growth
+//! never reallocates or remaps. Rows are only reached through `Tables::{pipe,dag,run,ctx,task}`
+//! and their `_mut` twins. A `Handle` is `(idx, generation)`; it resolves only while that
+//! slot is live and still has the same generation, which is bumped on every free.
+//! Task rows are allocated one by one here; size classes come in slice 3.
+#![forbid(unsafe_code)]
+
+use std::io;
+
+use memmap2::MmapMut;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+
+use super::alloc::{AllocError, SlotAlloc};
+use super::region::{DagSlot, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow};
+
+/// Each table starts on a 64 KiB boundary inside the mapping.
+pub const TABLE_ALIGN: usize = 64 * 1024;
+
+/// A row that carries an occupancy generation.
+pub trait Row: FromBytes + IntoBytes + KnownLayout + Immutable {
+    fn generation(&self) -> u32;
+    fn set_generation(&mut self, g: u32);
+}
+
+macro_rules! impl_row {
+    ($($t:ty),*) => {$(
+        impl Row for $t {
+            fn generation(&self) -> u32 { self.generation }
+            fn set_generation(&mut self, g: u32) { self.generation = g; }
+        }
+    )*};
+}
+impl_row!(PipelineRow, DagSlot, RunRow, RunCtxRow, TaskRow);
+
+/// Reference to a live row. Never leaves the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Handle {
+    pub idx: u32,
+    pub generation: u32,
+}
+
+/// Maximum rows per table.
+#[derive(Debug, Clone, Copy)]
+pub struct Caps {
+    pub pipe: u32,
+    pub dag: u32,
+    pub run: u32,
+    pub ctx: u32,
+    pub task: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Table {
+    Pipe,
+    Dag,
+    Run,
+    Ctx,
+    Task,
+}
+const TABLES: [Table; 5] = [Table::Pipe, Table::Dag, Table::Run, Table::Ctx, Table::Task];
+
+impl Caps {
+    fn get(&self, t: Table) -> u32 {
+        match t {
+            Table::Pipe => self.pipe,
+            Table::Dag => self.dag,
+            Table::Run => self.run,
+            Table::Ctx => self.ctx,
+            Table::Task => self.task,
+        }
+    }
+}
+
+fn round_up(n: usize, a: usize) -> usize {
+    n.div_ceil(a) * a
+}
+
+pub struct Tables {
+    map: MmapMut,
+    offsets: [usize; 5],
+    allocs: [SlotAlloc; 5],
+}
+
+impl Tables {
+    pub fn new(caps: Caps) -> io::Result<Self> {
+        let mut offsets = [0usize; 5];
+        let mut end = 0usize;
+        for (i, t) in TABLES.iter().enumerate() {
+            offsets[i] = end;
+            end = round_up(end + caps.get(*t) as usize * ROW_SIZE, TABLE_ALIGN);
+        }
+        // map_anon(0) fails on some platforms; keep at least one page.
+        let map = MmapMut::map_anon(end.max(TABLE_ALIGN))?;
+        let allocs = TABLES.map(|t| SlotAlloc::new(caps.get(t)));
+        Ok(Self {
+            map,
+            offsets,
+            allocs,
+        })
+    }
+
+    pub fn offset(&self, t: Table) -> usize {
+        self.offsets[t as usize]
+    }
+
+    pub fn alloc(&mut self, t: Table) -> Result<Handle, AllocError> {
+        let idx = self.allocs[t as usize].alloc()?;
+        let generation = self.generation_of(t, idx);
+        Ok(Handle { idx, generation })
+    }
+
+    /// Frees a live handle and bumps the slot's generation so the handle goes stale.
+    pub fn free(&mut self, t: Table, h: Handle) -> Result<(), AllocError> {
+        if !self.is_current(t, h) {
+            return Err(AllocError::NotLive { idx: h.idx });
+        }
+        self.allocs[t as usize].free(h.idx)?;
+        let next = h.generation.wrapping_add(1);
+        self.set_generation_of(t, h.idx, next);
+        Ok(())
+    }
+
+    /// True while `h` names a live slot with the same generation.
+    pub fn is_current(&self, t: Table, h: Handle) -> bool {
+        self.allocs[t as usize].is_live(h.idx) && self.generation_of(t, h.idx) == h.generation
+    }
+
+    fn bytes(&self, t: Table, idx: u32) -> &[u8] {
+        let off = self.offsets[t as usize] + idx as usize * ROW_SIZE;
+        &self.map[off..off + ROW_SIZE]
+    }
+
+    fn bytes_mut(&mut self, t: Table, idx: u32) -> &mut [u8] {
+        let off = self.offsets[t as usize] + idx as usize * ROW_SIZE;
+        &mut self.map[off..off + ROW_SIZE]
+    }
+
+    fn generation_of(&self, t: Table, idx: u32) -> u32 {
+        // Field offsets differ per row type, so read it through the type.
+        match t {
+            Table::Pipe => row::<PipelineRow>(self.bytes(t, idx)).generation(),
+            Table::Dag => row::<DagSlot>(self.bytes(t, idx)).generation(),
+            Table::Run => row::<RunRow>(self.bytes(t, idx)).generation(),
+            Table::Ctx => row::<RunCtxRow>(self.bytes(t, idx)).generation(),
+            Table::Task => row::<TaskRow>(self.bytes(t, idx)).generation(),
+        }
+    }
+
+    fn set_generation_of(&mut self, t: Table, idx: u32, g: u32) {
+        let b = self.bytes_mut(t, idx);
+        match t {
+            Table::Pipe => row_mut::<PipelineRow>(b).set_generation(g),
+            Table::Dag => row_mut::<DagSlot>(b).set_generation(g),
+            Table::Run => row_mut::<RunRow>(b).set_generation(g),
+            Table::Ctx => row_mut::<RunCtxRow>(b).set_generation(g),
+            Table::Task => row_mut::<TaskRow>(b).set_generation(g),
+        }
+    }
+
+    fn get<R: Row>(&self, t: Table, h: Handle) -> Option<&R> {
+        self.is_current(t, h)
+            .then(|| row::<R>(self.bytes(t, h.idx)))
+    }
+
+    fn get_mut<R: Row>(&mut self, t: Table, h: Handle) -> Option<&mut R> {
+        if !self.is_current(t, h) {
+            return None;
+        }
+        Some(row_mut::<R>(self.bytes_mut(t, h.idx)))
+    }
+}
+
+fn row<R: Row>(b: &[u8]) -> &R {
+    R::ref_from_bytes(b).expect("row slot is 64 bytes and 64-byte aligned")
+}
+
+fn row_mut<R: Row>(b: &mut [u8]) -> &mut R {
+    R::mut_from_bytes(b).expect("row slot is 64 bytes and 64-byte aligned")
+}
+
+macro_rules! accessors {
+    ($($get:ident, $get_mut:ident, $t:ty, $table:expr;)*) => {
+        impl Tables {$(
+            pub fn $get(&self, h: Handle) -> Option<&$t> { self.get::<$t>($table, h) }
+            pub fn $get_mut(&mut self, h: Handle) -> Option<&mut $t> { self.get_mut::<$t>($table, h) }
+        )*}
+    };
+}
+accessors! {
+    pipe, pipe_mut, PipelineRow, Table::Pipe;
+    dag, dag_mut, DagSlot, Table::Dag;
+    run, run_mut, RunRow, Table::Run;
+    ctx, ctx_mut, RunCtxRow, Table::Ctx;
+    task, task_mut, TaskRow, Table::Task;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(n: u32) -> Caps {
+        Caps {
+            pipe: n,
+            dag: n,
+            run: n,
+            ctx: n,
+            task: n,
+        }
+    }
+
+    #[test]
+    fn tables_are_64k_aligned_and_disjoint() {
+        let t = Tables::new(Caps {
+            pipe: 3,
+            dag: 2000,
+            run: 1,
+            ctx: 0,
+            task: 5,
+        })
+        .unwrap();
+        let offs: Vec<usize> = TABLES.iter().map(|x| t.offset(*x)).collect();
+        assert!(offs.iter().all(|o| o % TABLE_ALIGN == 0));
+        assert_eq!(offs[1], TABLE_ALIGN);
+        assert_eq!(
+            offs[2],
+            TABLE_ALIGN + round_up(2000 * ROW_SIZE, TABLE_ALIGN)
+        );
+        assert_eq!(offs[3], offs[2] + TABLE_ALIGN);
+        assert_eq!(offs[4], offs[3], "an empty table takes no space");
+    }
+
+    #[test]
+    fn fresh_rows_are_zero_and_writes_stick() {
+        let mut t = Tables::new(caps(4)).unwrap();
+        let h = t.alloc(Table::Run).unwrap();
+        assert_eq!(
+            h,
+            Handle {
+                idx: 0,
+                generation: 0
+            }
+        );
+        assert_eq!(t.run(h).unwrap().dag, 0);
+        t.run_mut(h).unwrap().dag = 7;
+        assert_eq!(t.run(h).unwrap().dag, 7);
+    }
+
+    #[test]
+    fn freed_handle_goes_stale_and_slot_comes_back_with_new_generation() {
+        let mut t = Tables::new(caps(4)).unwrap();
+        let h = t.alloc(Table::Pipe).unwrap();
+        t.free(Table::Pipe, h).unwrap();
+        assert!(t.pipe(h).is_none());
+        assert!(t.pipe_mut(h).is_none());
+        assert_eq!(t.free(Table::Pipe, h), Err(AllocError::NotLive { idx: 0 }));
+        let h2 = t.alloc(Table::Pipe).unwrap();
+        assert_eq!(
+            h2,
+            Handle {
+                idx: 0,
+                generation: 1
+            }
+        );
+        assert!(t.pipe(h).is_none(), "old handle stays stale after reuse");
+        assert!(t.pipe(h2).is_some());
+    }
+
+    #[test]
+    fn tables_do_not_share_slots() {
+        let mut t = Tables::new(caps(2)).unwrap();
+        let a = t.alloc(Table::Dag).unwrap();
+        let b = t.alloc(Table::Task).unwrap();
+        t.task_mut(b).unwrap().run = 99;
+        assert!(t.dag(a).is_some());
+        t.free(Table::Dag, a).unwrap();
+        assert_eq!(t.task(b).unwrap().run, 99);
+    }
+
+    #[test]
+    fn cap_is_an_error() {
+        let mut t = Tables::new(caps(1)).unwrap();
+        t.alloc(Table::Ctx).unwrap();
+        assert_eq!(t.alloc(Table::Ctx), Err(AllocError::Capacity { cap: 1 }));
+    }
+
+    #[test]
+    fn handles_never_resolve_after_free_random() {
+        let mut t = Tables::new(caps(16)).unwrap();
+        let mut live: Vec<Handle> = Vec::new();
+        let mut dead: Vec<Handle> = Vec::new();
+        let mut s: u64 = 42;
+        for _ in 0..5_000 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let r = (s >> 33) as usize;
+            if r.is_multiple_of(2) || live.is_empty() {
+                if let Ok(h) = t.alloc(Table::Task) {
+                    live.push(h);
+                }
+            } else {
+                let h = live.swap_remove(r % live.len());
+                t.free(Table::Task, h).unwrap();
+                dead.push(h);
+            }
+            assert!(live.iter().all(|h| t.task(*h).is_some()));
+            assert!(dead.iter().all(|h| t.task(*h).is_none()));
+        }
+    }
+}
