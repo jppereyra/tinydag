@@ -3,6 +3,8 @@
 //! Holds a registry of compiled DAGs and dispatches on-demand runs via
 //! `trigger()`. Each triggered run executes as an independent tokio task.
 
+pub mod region;
+
 use std::sync::Arc;
 
 use dashmap::DashMap;
