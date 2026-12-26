@@ -2,6 +2,7 @@
 name = "tinydag"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.99"
 default-run = "tinydag"
 description = "A tiny, embedded-first DAG orchestrator written in Rust"
 repository = "https://github.com/jppereyra/tinydag"
