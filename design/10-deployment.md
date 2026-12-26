@@ -13,6 +13,9 @@ supervisor that restarts it on crash — systemd is the reference setup:
 ExecStart=/usr/local/bin/tinydag serve --state-dir /var/lib/tinydag
 Restart=on-failure
 RestartSec=2
+# exit code 64 = tinydag's "stale state format, refusing to start";
+# without this, the refusal below becomes a 2-second restart loop.
+RestartPreventExitStatus=64
 ```
 
 Any supervisor with equivalent restart-on-failure semantics (runit, Docker
@@ -71,7 +74,8 @@ bumped whenever the scheduler-state format changes. On startup:
 - version matches: start normally.
 - version differs (or file missing with state present): **refuse to start**
   with a clear message naming the found and expected versions and the drain
-  procedure. The operator then either moves the stale scheduler state aside
+  procedure, exiting with the dedicated code **64** so supervisors can be told
+  not to restart-loop on it (see the systemd unit above). The operator then either moves the stale scheduler state aside
   (history stays — its format is stable) and starts empty, or rolls back the
   binary and drains properly. tinydag never silently discards or converts
   state on its own.
