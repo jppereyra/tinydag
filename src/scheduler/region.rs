@@ -371,6 +371,7 @@ const _: () = {
     assert!(size_of::<BlockLine>() == 64 && std::mem::align_of::<BlockLine>() == 64);
     assert!(offset_of!(Chunk0, blocks) == 512);
     assert!(size_of::<Chunk0>() == 576);
+    assert!(EPOCHS_OFFSET >= size_of::<Chunk0>() && EPOCHS_OFFSET.is_multiple_of(64));
 };
 
 /// `(row.field, offset, size)` for every field of every row.
@@ -538,10 +539,11 @@ mod tests {
 
     #[test]
     fn chunk0_len_fits_both_epoch_arrays() {
-        assert_eq!(chunk0_len(0), 512);
-        assert_eq!(chunk0_len(1), 512 + 64);
-        assert_eq!(chunk0_len(4), 512 + 64);
-        assert_eq!(chunk0_len(5), 512 + 128);
+        // Derived from EPOCHS_OFFSET so a new chunk 0 line doesn't break this test.
+        assert_eq!(chunk0_len(0), EPOCHS_OFFSET);
+        assert_eq!(chunk0_len(1), EPOCHS_OFFSET + 64);
+        assert_eq!(chunk0_len(4), EPOCHS_OFFSET + 64);
+        assert_eq!(chunk0_len(5), EPOCHS_OFFSET + 128);
         for n in 0..100 {
             assert!(chunk0_len(n) >= EPOCHS_OFFSET + 16 * n);
             assert_eq!(chunk0_len(n) % ROW_SIZE, 0);
