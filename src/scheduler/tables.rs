@@ -1163,13 +1163,25 @@ mod tests {
         for seed in [1u64, 99, 0xdead_beef] {
             let mut t = tables_tc(64, 512);
             let mut live: Vec<Handle> = Vec::new();
+            // Counted independently of the region, so a bug that moves rows between
+            // "free" and "retired" can't cancel out in the conservation law.
+            let mut retired_rows = 0u32;
             let mut s = seed;
             for _ in 0..1_500 {
                 s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 let r = (s >> 33) as usize;
                 if r.is_multiple_of(3) && !live.is_empty() {
                     let run = live.swap_remove(r % live.len());
+                    if r.is_multiple_of(7) {
+                        // Exhaust one row so the block retires instead of being listed.
+                        let base = t.task_base(run.idx).unwrap();
+                        let rows = t.task_block_rows(run.idx);
+                        t.set_generation_of(Table::Task, base + (r as u32 % rows), u32::MAX - 1);
+                        retired_rows += rows;
+                    }
                     t.free(Table::Run, run).unwrap(); // frees the block too
+                    let a = t.hdr().alloc[Table::Task as usize];
+                    assert_eq!(a.retired, retired_rows, "retired rows vs model");
                 } else if live.len() < 64 {
                     let run = t.alloc(Table::Run).unwrap();
                     if t.start_tasks(run, 1 + r % 64).is_ok() {
