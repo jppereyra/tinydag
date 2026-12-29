@@ -49,22 +49,6 @@ pub const TABLE_ALIGN: usize = 64 * 1024;
 pub trait Bytes: FromBytes + IntoBytes + KnownLayout + Immutable {}
 impl<T: FromBytes + IntoBytes + KnownLayout + Immutable> Bytes for T {}
 
-/// A row that carries an occupancy generation.
-pub trait Row: Bytes {
-    fn generation(&self) -> u32;
-    fn set_generation(&mut self, g: u32);
-}
-
-macro_rules! impl_row {
-    ($($t:ty),*) => {$(
-        impl Row for $t {
-            fn generation(&self) -> u32 { <$t>::generation(self) }
-            fn set_generation(&mut self, g: u32) { <$t>::set_generation(self, g) }
-        }
-    )*};
-}
-impl_row!(PipelineRow, DagSlot, RunRow, TaskRow);
-
 /// Reference to a live row. Never leaves the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Handle {
