@@ -508,7 +508,8 @@ mod tests {
     #[should_panic(expected = "region write outside a tick")]
     fn write_outside_a_tick_panics() {
         let mut t = Tables::new(caps(1)).unwrap();
-        let _ = t.alloc(Table::Pipe);
+        // alloc(Run) writes the row's task_base, so it goes through bytes_mut.
+        let _ = t.alloc(Table::Run);
     }
 
     #[test]
@@ -552,8 +553,11 @@ mod tests {
             h
         };
         let paths: [(&str, Setup, Op); 9] = [
+            // Only alloc(Run) writes row bytes (task_base). Allocating a pipe or dag slot
+            // changes allocator state only, which is not in the region until AllocState
+            // is wired into chunk 0.
             ("alloc", none, |t, _| {
-                (Table::Pipe, t.alloc(Table::Pipe).unwrap().idx)
+                (Table::Run, t.alloc(Table::Run).unwrap().idx)
             }),
             (
                 "free",
@@ -616,6 +620,7 @@ mod tests {
         let mut t = open(caps(4)).unwrap();
         let p = t.alloc(Table::Pipe).unwrap();
         let d = t.alloc(Table::Dag).unwrap();
+        t.dag_mut(d).unwrap().refs = 1;
         let first = t.seq();
         let seq = next_tick(&mut t);
         t.pipe_mut(p).unwrap().next = 1;
