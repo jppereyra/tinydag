@@ -1183,6 +1183,21 @@ mod tests {
         };
         t.free(Table::Pipe, h).unwrap();
         assert!(t.pipe(h).is_none(), "retired handle must not resolve");
+        // Retiring moves the counters differently from freeing: nothing goes on the list.
+        let a = t.hdr().alloc[Table::Pipe as usize];
+        assert_eq!((a.retired, a.live, a.free_head), (1, 0, NONE_U32));
+        check_alloc_invariants(&t, Table::Pipe, &[]);
+        let r = Tables::reopen_from_bytes(t.region_bytes()).unwrap();
+        assert_eq!(
+            r.hdr().alloc[Table::Pipe as usize],
+            a,
+            "retire survives reopen"
+        );
+        check_alloc_invariants(&r, Table::Pipe, &[]);
+        assert!(
+            r.pipe(h).is_none(),
+            "retired handle must not resolve after reopen"
+        );
         assert_eq!(t.free(Table::Pipe, h), Err(AllocError::NotLive { idx: 0 }));
         assert_eq!(
             t.alloc(Table::Pipe).unwrap().idx,
