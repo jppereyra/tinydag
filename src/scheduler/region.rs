@@ -5,6 +5,11 @@
 //! generation; `NONE_U32` / `NONE_U16` mark an empty reference. This slice defines only the
 //! row layouts and the checks that pin them. Mapping, accessors and
 //! allocation come in later slices.
+//!
+//! Chunk 0 (slice 4a) is the region's header: a 64-byte `StaticHeader`, eight
+//! `TableDesc`s, one cache line each for the loop, persist and cold sequence numbers,
+//! eight `AllocState`s, then the per-chunk `epoch[]` / `prev_epoch[]` arrays. Like the
+//! rows, its layout is folded into `LAYOUT_HASH`. Nothing writes it yet.
 #![forbid(unsafe_code)]
 
 use std::mem::{offset_of, size_of};
@@ -29,7 +34,7 @@ pub const ROW_SIZE: usize = 64;
 
 /// Bump this whenever a row layout changes on purpose, together with
 /// `PINNED_LAYOUT_HASH` in the tests.
-pub const LAYOUT_VERSION: u32 = 1;
+pub const LAYOUT_VERSION: u32 = 2;
 
 macro_rules! u8_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
@@ -184,6 +189,133 @@ const _: () = {
 };
 
 /// `(row.field, offset, size)` for every field of every row.
+/// Identifies a tinydag region (`StaticHeader::magic`).
+pub const MAGIC: [u8; 8] = *b"TINYDAG\0";
+
+/// Bumped when the meaning of chunk 0 changes without its layout changing.
+pub const ABI: u32 = 1;
+
+/// Table descriptor slots in chunk 0 (five used today, three spare).
+pub const TABLE_SLOTS: usize = 8;
+
+/// Fixed identity of a region. Written once at creation, never changed.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct StaticHeader {
+    pub magic: [u8; 8],
+    pub layout_version: u32,
+    pub abi: u32,
+    pub layout_hash: u64,
+    pub boot: u64,
+    pub total_len: u64,
+    pub chunk_size: u32,
+    pub n_chunks: u32,
+    pub _pad: [u8; 16],
+}
+
+impl StaticHeader {
+    pub const fn new(boot: u64, total_len: u64, chunk_size: u32, n_chunks: u32) -> Self {
+        Self {
+            magic: MAGIC,
+            layout_version: LAYOUT_VERSION,
+            abi: ABI,
+            layout_hash: LAYOUT_HASH,
+            boot,
+            total_len,
+            chunk_size,
+            n_chunks,
+            _pad: [0; 16],
+        }
+    }
+}
+
+/// Where one table lives in the region.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable,
+)]
+pub struct TableDesc {
+    pub offset: u64,
+    pub cap: u32,
+    pub row_size: u32,
+}
+
+/// Written by the loop every tick: `seq` odd while a tick is open, even between ticks.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct LoopLine {
+    pub seq: u64,
+    pub now_ms: u64,
+    pub gap_granted: u64,
+    pub _pad: [u8; 40],
+}
+
+/// Written by the persist side (Phase B sidecar).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct PersistLine {
+    pub durable_seq: u64,
+    pub reader_wants_gap: u64,
+    pub _pad: [u8; 48],
+}
+
+/// Written by the cold writer.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct ColdLine {
+    pub cold_durable_seq: u64,
+    pub _pad: [u8; 56],
+}
+
+/// Allocator state of one table, so a snapshot can restore free lists.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable,
+)]
+pub struct AllocState {
+    pub free_head: u32,
+    pub hwm: u32,
+    pub live: u32,
+    pub _pad: u32,
+}
+
+/// The fixed part of chunk 0. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64`
+/// each) follow at `EPOCHS_OFFSET`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct Chunk0 {
+    pub header: StaticHeader,
+    pub tables: [TableDesc; TABLE_SLOTS],
+    pub loop_line: LoopLine,
+    pub persist_line: PersistLine,
+    pub cold_line: ColdLine,
+    pub alloc: [AllocState; TABLE_SLOTS],
+}
+
+/// Byte offset of `epoch[0]` in chunk 0.
+pub const EPOCHS_OFFSET: usize = size_of::<Chunk0>();
+
+/// Bytes chunk 0 needs for `n_chunks` chunks, rounded up to a cache line.
+pub const fn chunk0_len(n_chunks: usize) -> usize {
+    (EPOCHS_OFFSET + 2 * size_of::<u64>() * n_chunks).div_ceil(ROW_SIZE) * ROW_SIZE
+}
+
+const _: () = {
+    assert!(size_of::<StaticHeader>() == 64);
+    assert!(size_of::<TableDesc>() == 16);
+    // Size, not just alignment: a field added later must not spill onto a second line.
+    assert!(size_of::<LoopLine>() == 64 && std::mem::align_of::<LoopLine>() == 64);
+    assert!(size_of::<PersistLine>() == 64 && std::mem::align_of::<PersistLine>() == 64);
+    assert!(size_of::<ColdLine>() == 64 && std::mem::align_of::<ColdLine>() == 64);
+    assert!(size_of::<AllocState>() == 16);
+    assert!(offset_of!(Chunk0, tables) == 64);
+    assert!(offset_of!(Chunk0, loop_line) == 192);
+    assert!(offset_of!(Chunk0, persist_line) == 256);
+    assert!(offset_of!(Chunk0, cold_line) == 320);
+    assert!(offset_of!(Chunk0, alloc) == 384);
+    assert!(size_of::<Chunk0>() == 512);
+};
+
 macro_rules! fields {
     ($row:ident: $($f:ident: $t:ty),* $(,)?) => {
         [$((concat!(stringify!($row), ".", stringify!($f)), offset_of!($row, $f), size_of::<$t>())),*]
@@ -207,6 +339,20 @@ const TASK_FIELDS: [(&str, usize, usize); 16] = fields!(TaskRow:
     dispatched_ms: u64, deadline_ms: u64, attempt: u64, ready_seq: u64, grace_ms: u32,
     run: u32, generation: u32, session_nonce: u32, started_delta_ms: u32, applied_seq: u32,
     deps_left: u16, node: u16, state: TaskState, error: u8, flags: u8, retries_used: u8);
+
+const HEADER_FIELDS: [(&str, usize, usize); 9] = fields!(StaticHeader:
+    magic: [u8; 8], layout_version: u32, abi: u32, layout_hash: u64, boot: u64, total_len: u64,
+    chunk_size: u32, n_chunks: u32, _pad: [u8; 16]);
+const TABLE_DESC_FIELDS: [(&str, usize, usize); 3] = fields!(TableDesc:
+    offset: u64, cap: u32, row_size: u32);
+const LOOP_FIELDS: [(&str, usize, usize); 4] = fields!(LoopLine:
+    seq: u64, now_ms: u64, gap_granted: u64, _pad: [u8; 40]);
+const PERSIST_FIELDS: [(&str, usize, usize); 3] = fields!(PersistLine:
+    durable_seq: u64, reader_wants_gap: u64, _pad: [u8; 48]);
+const COLD_FIELDS: [(&str, usize, usize); 2] = fields!(ColdLine:
+    cold_durable_seq: u64, _pad: [u8; 56]);
+const ALLOC_STATE_FIELDS: [(&str, usize, usize); 4] = fields!(AllocState:
+    free_head: u32, hwm: u32, live: u32, _pad: u32);
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -233,7 +379,7 @@ const fn fnv_fields(mut h: u64, fields: &[(&str, usize, usize)]) -> u64 {
     h
 }
 
-/// FNV-1a over every row field's name, offset and size, in declaration order.
+/// FNV-1a over every row and chunk 0 field's name, offset and size, in declaration order.
 /// Any layout change moves this value; `layout_hash_is_pinned` then fails.
 pub const LAYOUT_HASH: u64 = {
     let mut h = FNV_OFFSET;
@@ -241,7 +387,13 @@ pub const LAYOUT_HASH: u64 = {
     h = fnv_fields(h, &DAG_FIELDS);
     h = fnv_fields(h, &RUN_FIELDS);
     h = fnv_fields(h, &CTX_FIELDS);
-    fnv_fields(h, &TASK_FIELDS)
+    h = fnv_fields(h, &TASK_FIELDS);
+    h = fnv_fields(h, &HEADER_FIELDS);
+    h = fnv_fields(h, &TABLE_DESC_FIELDS);
+    h = fnv_fields(h, &LOOP_FIELDS);
+    h = fnv_fields(h, &PERSIST_FIELDS);
+    h = fnv_fields(h, &COLD_FIELDS);
+    fnv_fields(h, &ALLOC_STATE_FIELDS)
 };
 
 #[cfg(test)]
@@ -251,7 +403,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0xbb39_06d0_d492_6132;
+    const PINNED_LAYOUT_HASH: u64 = 0xc772_792a_4da4_46f2;
 
     #[test]
     fn layout_hash_is_pinned() {
@@ -259,6 +411,65 @@ mod tests {
             LAYOUT_HASH, PINNED_LAYOUT_HASH,
             "row layout changed: LAYOUT_HASH = {LAYOUT_HASH:#018x}"
         );
+    }
+
+    #[test]
+    fn layout_hash_catches_a_change() {
+        let base = fnv_fields(FNV_OFFSET, &TASK_FIELDS);
+        let mut swapped = TASK_FIELDS;
+        swapped.swap(0, 1);
+        assert_ne!(fnv_fields(FNV_OFFSET, &swapped), base, "reordered fields");
+        let mut resized = TASK_FIELDS;
+        resized[4].2 += 1;
+        assert_ne!(fnv_fields(FNV_OFFSET, &resized), base, "resized field");
+        let mut renamed = TASK_FIELDS;
+        renamed[0].0 = "TaskRow.dispatched_at";
+        assert_ne!(fnv_fields(FNV_OFFSET, &renamed), base, "renamed field");
+    }
+
+    fn covers(fields: &[(&str, usize, usize)], len: usize) {
+        let mut end = 0;
+        for &(name, offset, size) in fields {
+            assert_eq!(
+                offset, end,
+                "{name} does not follow the previous field (padding?)"
+            );
+            end = offset + size;
+        }
+        assert_eq!(end, len, "fields do not cover the whole struct");
+    }
+
+    #[test]
+    fn chunk0_field_tables_cover_each_struct() {
+        covers(&HEADER_FIELDS, 64);
+        covers(&TABLE_DESC_FIELDS, 16);
+        covers(&LOOP_FIELDS, 64);
+        covers(&PERSIST_FIELDS, 64);
+        covers(&COLD_FIELDS, 64);
+        covers(&ALLOC_STATE_FIELDS, 16);
+    }
+
+    #[test]
+    fn static_header_round_trips() {
+        let h = StaticHeader::new(7, 1 << 20, 64 * 1024, 16);
+        let back = StaticHeader::read_from_bytes(h.as_bytes()).unwrap();
+        assert_eq!(back, h);
+        assert_eq!(back.magic, MAGIC);
+        assert_eq!(back.layout_version, LAYOUT_VERSION);
+        assert_eq!(back.layout_hash, LAYOUT_HASH);
+        assert_eq!(back.n_chunks, 16);
+    }
+
+    #[test]
+    fn chunk0_len_fits_both_epoch_arrays() {
+        assert_eq!(chunk0_len(0), 512);
+        assert_eq!(chunk0_len(1), 512 + 64);
+        assert_eq!(chunk0_len(4), 512 + 64);
+        assert_eq!(chunk0_len(5), 512 + 128);
+        for n in 0..100 {
+            assert!(chunk0_len(n) >= EPOCHS_OFFSET + 16 * n);
+            assert_eq!(chunk0_len(n) % ROW_SIZE, 0);
+        }
     }
 
     fn covers_row(fields: &[(&str, usize, usize)]) {
