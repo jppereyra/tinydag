@@ -49,6 +49,10 @@ pub const TABLE_ALIGN: usize = 64 * 1024;
 /// Unit of change tracking (`epoch[c]` covers bytes `[c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE)`).
 pub const CHUNK_SIZE: usize = TABLE_ALIGN;
 
+// Tables end on `TABLE_ALIGN` boundaries; this makes the region a whole number of
+// chunks, so no tail chunk is ever left without an epoch.
+const _: () = assert!(TABLE_ALIGN % CHUNK_SIZE == 0);
+
 /// Bytes reserved for chunk 0 in front of tables that take `tables_len` bytes: the
 /// smallest multiple of `TABLE_ALIGN` that holds `chunk0_len` for the whole region,
 /// itself included. One 64 KiB span is enough up to about 4,000 chunks (256 MiB).
@@ -134,6 +138,7 @@ impl Tables {
             *o += span;
         }
         let total = span + end;
+        debug_assert_eq!(total % CHUNK_SIZE, 0, "region must be whole chunks");
         let n_chunks = total / CHUNK_SIZE;
         let map = MmapMut::map_anon(total)?;
         let allocs = TABLES.map(|t| {
@@ -149,7 +154,8 @@ impl Tables {
             blocks: BlockAlloc::new(caps.task),
         };
         let hdr = t.hdr_mut();
-        // `boot` is filled in by the loop once it has a boot id.
+        // `boot` is filled in by the loop once it has a boot id; 0 means "never booted",
+        // so a restore check must not treat it as a real id.
         hdr.header = StaticHeader::new(0, total as u64, CHUNK_SIZE as u32, n_chunks as u32);
         for (i, tab) in TABLES.iter().enumerate() {
             hdr.tables[i] = TableDesc {
@@ -161,14 +167,29 @@ impl Tables {
         Ok(t)
     }
 
-    /// Chunk 0: the region header, table descriptors and sequence lines.
+    /// Chunk 0: the region header, table descriptors and sequence lines. Anyone can
+    /// read it:
+    ///
+    /// ```
+    /// use tinydag::scheduler::tables::{Caps, Tables};
+    /// let t = Tables::new(Caps { pipe: 1, dag: 1, run: 1, task: 0 }).unwrap();
+    /// assert!(t.hdr().header.n_chunks > 0);
+    /// ```
+    ///
+    /// but only the scheduler writes it. This must not compile outside the crate:
+    ///
+    /// ```compile_fail
+    /// use tinydag::scheduler::tables::{Caps, Tables};
+    /// let mut t = Tables::new(Caps { pipe: 1, dag: 1, run: 1, task: 0 }).unwrap();
+    /// t.hdr_mut().header.n_chunks = 0;
+    /// ```
     pub fn hdr(&self) -> &Chunk0 {
         Chunk0::ref_from_bytes(&self.map[..size_of::<Chunk0>()])
             .expect("chunk 0 sits at the start of a page-aligned mapping")
     }
 
-    /// The only way to write chunk 0.
-    pub fn hdr_mut(&mut self) -> &mut Chunk0 {
+    /// The only way to write chunk 0; crate-private.
+    pub(crate) fn hdr_mut(&mut self) -> &mut Chunk0 {
         Chunk0::mut_from_bytes(&mut self.map[..size_of::<Chunk0>()])
             .expect("chunk 0 sits at the start of a page-aligned mapping")
     }
