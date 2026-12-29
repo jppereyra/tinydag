@@ -27,7 +27,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 use super::alloc::{AllocError, SlotAlloc};
 use super::blocks::{BlockAlloc, BlockError};
 use super::region::{
-    DagSlot, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow, TaskRow,
+    Chunk0, DagSlot, EPOCHS_OFFSET, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow,
+    StaticHeader, TableDesc, TaskRow, chunk0_len,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -44,6 +45,24 @@ pub enum TaskError {
 
 /// Each table starts on a 64 KiB boundary inside the mapping.
 pub const TABLE_ALIGN: usize = 64 * 1024;
+
+/// Unit of change tracking (`epoch[c]` covers bytes `[c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE)`).
+pub const CHUNK_SIZE: usize = TABLE_ALIGN;
+
+/// Bytes reserved for chunk 0 in front of tables that take `tables_len` bytes: the
+/// smallest multiple of `TABLE_ALIGN` that holds `chunk0_len` for the whole region,
+/// itself included. One 64 KiB span is enough up to about 4,000 chunks (256 MiB).
+fn chunk0_span(tables_len: usize) -> usize {
+    let mut span = TABLE_ALIGN;
+    loop {
+        let n_chunks = (span + tables_len).div_ceil(CHUNK_SIZE);
+        let need = round_up(chunk0_len(n_chunks), TABLE_ALIGN);
+        if need <= span {
+            return span;
+        }
+        span = need;
+    }
+}
 
 /// Any 64-byte row type.
 pub trait Bytes: FromBytes + IntoBytes + KnownLayout + Immutable {}
@@ -109,20 +128,56 @@ impl Tables {
             offsets[i] = end;
             end = round_up(end + caps.get(*t) as usize * ROW_SIZE, TABLE_ALIGN);
         }
-        // map_anon(0) fails on some platforms; keep at least one page.
-        let map = MmapMut::map_anon(end.max(TABLE_ALIGN))?;
+        // Chunk 0 goes first; every table moves up behind it.
+        let span = chunk0_span(end);
+        for o in &mut offsets {
+            *o += span;
+        }
+        let total = span + end;
+        let n_chunks = total / CHUNK_SIZE;
+        let map = MmapMut::map_anon(total)?;
         let allocs = TABLES.map(|t| {
             SlotAlloc::new(match t {
                 Table::Ctx | Table::Task => 0,
                 _ => caps.get(t),
             })
         });
-        Ok(Self {
+        let mut t = Self {
             map,
             offsets,
             allocs,
             blocks: BlockAlloc::new(caps.task),
-        })
+        };
+        let hdr = t.hdr_mut();
+        // `boot` is filled in by the loop once it has a boot id.
+        hdr.header = StaticHeader::new(0, total as u64, CHUNK_SIZE as u32, n_chunks as u32);
+        for (i, tab) in TABLES.iter().enumerate() {
+            hdr.tables[i] = TableDesc {
+                offset: offsets[i] as u64,
+                cap: caps.get(*tab),
+                row_size: ROW_SIZE as u32,
+            };
+        }
+        Ok(t)
+    }
+
+    /// Chunk 0: the region header, table descriptors and sequence lines.
+    pub fn hdr(&self) -> &Chunk0 {
+        Chunk0::ref_from_bytes(&self.map[..size_of::<Chunk0>()])
+            .expect("chunk 0 sits at the start of a page-aligned mapping")
+    }
+
+    /// The only way to write chunk 0.
+    pub fn hdr_mut(&mut self) -> &mut Chunk0 {
+        Chunk0::mut_from_bytes(&mut self.map[..size_of::<Chunk0>()])
+            .expect("chunk 0 sits at the start of a page-aligned mapping")
+    }
+
+    /// `epoch[c]` for every chunk (all zero until stamping lands).
+    pub fn epochs(&self) -> &[u64] {
+        let n = self.hdr().header.n_chunks as usize;
+        <[u64]>::ref_from_bytes(&self.map[EPOCHS_OFFSET..EPOCHS_OFFSET + 8 * n])
+            .expect("epoch array is 8-byte aligned and in chunk 0")
     }
 
     pub fn offset(&self, t: Table) -> usize {
@@ -377,14 +432,65 @@ mod tests {
         .unwrap();
         let offs: Vec<usize> = TABLES.iter().map(|x| t.offset(*x)).collect();
         assert!(offs.iter().all(|o| o % TABLE_ALIGN == 0));
-        assert_eq!(offs[1], TABLE_ALIGN);
-        assert_eq!(
-            offs[2],
-            TABLE_ALIGN + round_up(2000 * ROW_SIZE, TABLE_ALIGN)
-        );
+        assert_eq!(offs[0], TABLE_ALIGN, "chunk 0 takes the first span");
+        assert_eq!(offs[1], offs[0] + TABLE_ALIGN);
+        assert_eq!(offs[2], offs[1] + round_up(2000 * ROW_SIZE, TABLE_ALIGN));
         assert_eq!(offs[3], offs[2] + TABLE_ALIGN);
         assert_eq!(offs[4], offs[3] + TABLE_ALIGN, "ctx is sized like run");
         assert_eq!(t.map.len(), offs[4], "an empty table takes no space");
+    }
+
+    #[test]
+    fn header_describes_the_region() {
+        let caps = Caps {
+            pipe: 3,
+            dag: 2000,
+            run: 5,
+            task: 64,
+        };
+        let t = Tables::new(caps).unwrap();
+        let h = t.hdr();
+        assert_eq!(h.header.magic, super::super::region::MAGIC);
+        assert_eq!(h.header.layout_hash, super::super::region::LAYOUT_HASH);
+        assert_eq!(h.header.total_len as usize, t.map.len());
+        assert_eq!(h.header.chunk_size as usize, CHUNK_SIZE);
+        assert_eq!(h.header.n_chunks as usize * CHUNK_SIZE, t.map.len());
+        for (i, tab) in TABLES.iter().enumerate() {
+            assert_eq!(h.tables[i].offset as usize, t.offset(*tab), "{tab:?}");
+            assert_eq!(h.tables[i].cap, caps.get(*tab), "{tab:?}");
+            assert_eq!(h.tables[i].row_size as usize, ROW_SIZE, "{tab:?}");
+        }
+        assert_eq!(h.tables[5], TableDesc::default(), "spare slots stay empty");
+        assert_eq!(t.epochs().len(), h.header.n_chunks as usize);
+        assert!(t.epochs().iter().all(|&e| e == 0));
+    }
+
+    #[test]
+    fn chunk0_never_overlaps_the_tables() {
+        let t = Tables::new(caps(4)).unwrap();
+        let n = t.hdr().header.n_chunks as usize;
+        assert!(chunk0_len(n) <= t.offset(Table::Pipe));
+    }
+
+    #[test]
+    fn chunk0_span_grows_for_big_regions() {
+        assert_eq!(chunk0_span(0), TABLE_ALIGN);
+        for tables_len in [
+            0,
+            TABLE_ALIGN,
+            4000 * CHUNK_SIZE,
+            5000 * CHUNK_SIZE,
+            1 << 36,
+        ] {
+            let span = chunk0_span(tables_len);
+            let n = (span + tables_len) / CHUNK_SIZE;
+            assert_eq!(span % TABLE_ALIGN, 0);
+            assert!(
+                chunk0_len(n) <= span,
+                "{tables_len}: {n} chunks don't fit in {span}"
+            );
+        }
+        assert!(chunk0_span(5000 * CHUNK_SIZE) > TABLE_ALIGN);
     }
 
     #[test]
