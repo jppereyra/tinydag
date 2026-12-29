@@ -197,7 +197,29 @@ impl Tables {
             .expect("chunk 0 sits at the start of a page-aligned mapping")
     }
 
-    /// `epoch[c]` for every chunk (all zero until stamping lands).
+    /// Opens a tick: `seq` goes from even to odd. Every row write must happen inside a
+    /// tick, so it can be stamped with this tick's `seq`.
+    pub fn tick_begin(&mut self, now_ms: u64) {
+        let line = &mut self.hdr_mut().loop_line;
+        debug_assert!(line.seq.is_multiple_of(2), "tick_begin inside an open tick");
+        line.seq += 1;
+        line.now_ms = now_ms;
+    }
+
+    /// Closes the tick: `seq` goes from odd to even.
+    pub fn tick_end(&mut self) {
+        let line = &mut self.hdr_mut().loop_line;
+        debug_assert!(!line.seq.is_multiple_of(2), "tick_end without tick_begin");
+        line.seq += 1;
+    }
+
+    /// Current tick sequence number: odd while a tick is open.
+    pub fn seq(&self) -> u64 {
+        self.hdr().loop_line.seq
+    }
+
+    /// `epoch[c]` for every chunk: the `seq` of the last tick that wrote chunk `c`
+    /// (0 if never written).
     pub fn epochs(&self) -> &[u64] {
         let n = self.hdr().header.n_chunks as usize;
         <[u64]>::ref_from_bytes(&self.map[EPOCHS_OFFSET..EPOCHS_OFFSET + 8 * n])
@@ -363,9 +385,25 @@ impl Tables {
         &self.map[off..off + ROW_SIZE]
     }
 
+    /// The single write path for rows. Stamps the row's chunk with the current tick.
     fn bytes_mut(&mut self, t: Table, idx: u32) -> &mut [u8] {
         let off = self.offsets[t as usize] + idx as usize * ROW_SIZE;
+        self.stamp(off);
         &mut self.map[off..off + ROW_SIZE]
+    }
+
+    /// Marks the chunk holding byte `off` as written in this tick. A row never spans
+    /// two chunks (64-byte rows, 64 KiB-aligned tables, 64 KiB chunks).
+    fn stamp(&mut self, off: usize) {
+        let seq = self.seq();
+        debug_assert!(!seq.is_multiple_of(2), "region write outside a tick");
+        let n = self.hdr().header.n_chunks as usize;
+        let epochs = <[u64]>::mut_from_bytes(&mut self.map[EPOCHS_OFFSET..EPOCHS_OFFSET + 8 * n])
+            .expect("epoch array is 8-byte aligned and in chunk 0");
+        let c = off / CHUNK_SIZE;
+        if epochs[c] != seq {
+            epochs[c] = seq;
+        }
     }
 
     fn generation_of(&self, t: Table, idx: u32) -> u32 {
@@ -436,6 +474,157 @@ accessors! {
 mod tests {
     use super::*;
 
+    /// Tables with a tick already open, so tests can write.
+    fn open(caps: Caps) -> io::Result<Tables> {
+        let mut t = Tables::new(caps)?;
+        t.tick_begin(0);
+        Ok(t)
+    }
+
+    /// Opens a fresh tick and returns its `seq`.
+    fn next_tick(t: &mut Tables) -> u64 {
+        t.tick_end();
+        t.tick_begin(0);
+        t.seq()
+    }
+
+    fn chunk_of(t: &Tables, table: Table, idx: u32) -> usize {
+        (t.offset(table) + idx as usize * ROW_SIZE) / CHUNK_SIZE
+    }
+
+    #[test]
+    fn ticks_flip_seq_parity() {
+        let mut t = Tables::new(caps(1)).unwrap();
+        assert_eq!(t.seq(), 0);
+        t.tick_begin(5);
+        assert_eq!(t.seq(), 1);
+        assert_eq!(t.hdr().loop_line.now_ms, 5);
+        t.tick_end();
+        assert_eq!(t.seq(), 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "region write outside a tick")]
+    fn write_outside_a_tick_panics() {
+        let mut t = Tables::new(caps(1)).unwrap();
+        let _ = t.alloc(Table::Pipe);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "region write outside a tick")]
+    fn write_after_tick_end_panics() {
+        let mut t = open(caps(1)).unwrap();
+        let h = t.alloc(Table::Pipe).unwrap();
+        t.tick_end();
+        t.pipe_mut(h).unwrap().next = 1;
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "tick_end without tick_begin")]
+    fn tick_end_without_begin_panics() {
+        Tables::new(caps(1)).unwrap().tick_end();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "tick_begin inside an open tick")]
+    fn nested_tick_begin_panics() {
+        open(caps(1)).unwrap().tick_begin(0);
+    }
+
+    /// Every public write path, by name. A new `_mut` or writing method must be added
+    /// here, so the diff shows whether it is covered.
+    #[test]
+    fn every_write_path_marks_its_chunk() {
+        type Setup = fn(&mut Tables) -> Handle;
+        type Op = fn(&mut Tables, Handle) -> (Table, u32);
+        let none = |_: &mut Tables| Handle {
+            idx: 0,
+            generation: 0,
+        };
+        let run = |t: &mut Tables| t.alloc(Table::Run).unwrap();
+        let run_with_tasks = |t: &mut Tables| {
+            let h = t.alloc(Table::Run).unwrap();
+            t.start_tasks(h, 3).unwrap();
+            h
+        };
+        let paths: [(&str, Setup, Op); 9] = [
+            ("alloc", none, |t, _| {
+                (Table::Pipe, t.alloc(Table::Pipe).unwrap().idx)
+            }),
+            (
+                "free",
+                |t| t.alloc(Table::Dag).unwrap(),
+                |t, h| {
+                    t.free(Table::Dag, h).unwrap();
+                    (Table::Dag, h.idx)
+                },
+            ),
+            ("start_tasks", run, |t, h| {
+                (Table::Task, t.start_tasks(h, 3).unwrap())
+            }),
+            ("free_tasks", run_with_tasks, |t, h| {
+                let base = t.task_handle(h, 0).unwrap().idx;
+                t.free_tasks(h).unwrap();
+                (Table::Task, base)
+            }),
+            (
+                "pipe_mut",
+                |t| t.alloc(Table::Pipe).unwrap(),
+                |t, h| {
+                    t.pipe_mut(h).unwrap().next = 1;
+                    (Table::Pipe, h.idx)
+                },
+            ),
+            (
+                "dag_mut",
+                |t| t.alloc(Table::Dag).unwrap(),
+                |t, h| {
+                    t.dag_mut(h).unwrap().refs = 1;
+                    (Table::Dag, h.idx)
+                },
+            ),
+            ("run_mut", run, |t, h| {
+                t.run_mut(h).unwrap().next = 1;
+                (Table::Run, h.idx)
+            }),
+            ("ctx_mut", run, |t, h| {
+                t.ctx_mut(h).unwrap().params_blob = 1;
+                (Table::Ctx, h.idx)
+            }),
+            ("task_mut", run_with_tasks, |t, h| {
+                let task = t.task_handle(h, 0).unwrap();
+                t.task_mut(task).unwrap().attempt = 1;
+                (Table::Task, task.idx)
+            }),
+        ];
+        for (name, setup, op) in paths {
+            let mut t = open(caps(4)).unwrap();
+            let h = setup(&mut t);
+            let seq = next_tick(&mut t);
+            let (table, idx) = op(&mut t, h);
+            let c = chunk_of(&t, table, idx);
+            assert_eq!(t.epochs()[c], seq, "{name} did not stamp its chunk");
+        }
+    }
+
+    #[test]
+    fn untouched_chunks_keep_their_epoch() {
+        let mut t = open(caps(4)).unwrap();
+        let p = t.alloc(Table::Pipe).unwrap();
+        let d = t.alloc(Table::Dag).unwrap();
+        let first = t.seq();
+        let seq = next_tick(&mut t);
+        t.pipe_mut(p).unwrap().next = 1;
+        t.pipe_mut(p).unwrap().next = 2; // second touch, same tick
+        assert_eq!(t.epochs()[chunk_of(&t, Table::Pipe, p.idx)], seq);
+        assert_eq!(t.epochs()[chunk_of(&t, Table::Dag, d.idx)], first);
+        assert_eq!(t.epochs()[0], 0, "chunk 0 is not stamped by row writes");
+    }
+
     fn caps(n: u32) -> Caps {
         Caps {
             pipe: n,
@@ -447,7 +636,7 @@ mod tests {
 
     #[test]
     fn tables_are_64k_aligned_and_disjoint() {
-        let t = Tables::new(Caps {
+        let t = open(Caps {
             pipe: 3,
             dag: 2000,
             run: 1,
@@ -472,7 +661,7 @@ mod tests {
             run: 5,
             task: 64,
         };
-        let t = Tables::new(caps).unwrap();
+        let t = open(caps).unwrap();
         let h = t.hdr();
         assert_eq!(h.header.magic, super::super::region::MAGIC);
         assert_eq!(h.header.layout_hash, super::super::region::LAYOUT_HASH);
@@ -491,7 +680,7 @@ mod tests {
 
     #[test]
     fn chunk0_never_overlaps_the_tables() {
-        let t = Tables::new(caps(4)).unwrap();
+        let t = open(caps(4)).unwrap();
         let n = t.hdr().header.n_chunks as usize;
         assert!(chunk0_len(n) <= t.offset(Table::Pipe));
     }
@@ -519,7 +708,7 @@ mod tests {
 
     #[test]
     fn fresh_rows_are_zero_and_writes_stick() {
-        let mut t = Tables::new(caps(4)).unwrap();
+        let mut t = open(caps(4)).unwrap();
         let h = t.alloc(Table::Run).unwrap();
         assert_eq!(
             h,
@@ -535,7 +724,7 @@ mod tests {
 
     #[test]
     fn freed_handle_goes_stale_and_slot_comes_back_with_new_generation() {
-        let mut t = Tables::new(caps(4)).unwrap();
+        let mut t = open(caps(4)).unwrap();
         let h = t.alloc(Table::Pipe).unwrap();
         t.free(Table::Pipe, h).unwrap();
         assert!(t.pipe(h).is_none());
@@ -555,7 +744,7 @@ mod tests {
 
     #[test]
     fn tables_do_not_share_slots() {
-        let mut t = Tables::new(caps(2)).unwrap();
+        let mut t = open(caps(2)).unwrap();
         let a = t.alloc(Table::Dag).unwrap();
         let b = t.alloc(Table::Pipe).unwrap();
         t.pipe_mut(b).unwrap().dag = 99;
@@ -566,7 +755,7 @@ mod tests {
 
     #[test]
     fn run_owns_its_task_block() {
-        let mut t = Tables::new(caps(16)).unwrap();
+        let mut t = open(caps(16)).unwrap();
         let run = t.alloc(Table::Run).unwrap();
         assert_eq!(t.run(run).unwrap().task_base, NONE_U32);
         assert_eq!(t.task_handle(run, 0), None);
@@ -594,7 +783,7 @@ mod tests {
 
     #[test]
     fn freed_block_rows_are_stale_and_clean_on_reuse() {
-        let mut t = Tables::new(caps(16)).unwrap();
+        let mut t = open(caps(16)).unwrap();
         let run = t.alloc(Table::Run).unwrap();
         t.start_tasks(run, 2).unwrap();
         let h = t.task_handle(run, 1).unwrap();
@@ -613,7 +802,7 @@ mod tests {
 
     #[test]
     fn freeing_a_run_frees_its_block() {
-        let mut t = Tables::new(Caps {
+        let mut t = open(Caps {
             pipe: 1,
             dag: 1,
             run: 2,
@@ -632,7 +821,7 @@ mod tests {
 
     #[test]
     fn block_with_a_row_at_max_generation_is_retired() {
-        let mut t = Tables::new(Caps {
+        let mut t = open(Caps {
             pipe: 1,
             dag: 1,
             run: 1,
@@ -652,14 +841,14 @@ mod tests {
 
     #[test]
     fn cap_is_an_error() {
-        let mut t = Tables::new(caps(1)).unwrap();
+        let mut t = open(caps(1)).unwrap();
         t.alloc(Table::Run).unwrap();
         assert_eq!(t.alloc(Table::Run), Err(AllocError::Capacity { cap: 1 }));
     }
 
     #[test]
     fn reused_rows_start_clean() {
-        let mut t = Tables::new(caps(1)).unwrap();
+        let mut t = open(caps(1)).unwrap();
         let h = t.alloc(Table::Run).unwrap();
         t.run_mut(h).unwrap().dag = 9;
         t.ctx_mut(h).unwrap().params_blob = 9;
@@ -673,7 +862,7 @@ mod tests {
 
     #[test]
     fn slot_at_max_generation_is_retired() {
-        let mut t = Tables::new(caps(2)).unwrap();
+        let mut t = open(caps(2)).unwrap();
         let h = t.alloc(Table::Pipe).unwrap();
         t.pipe_mut(h).unwrap().set_generation(u32::MAX);
         let h = Handle {
@@ -693,7 +882,7 @@ mod tests {
 
     #[test]
     fn ctx_follows_the_run_handle() {
-        let mut t = Tables::new(caps(2)).unwrap();
+        let mut t = open(caps(2)).unwrap();
         let h = t.alloc(Table::Run).unwrap();
         t.ctx_mut(h).unwrap().params_blob = 5;
         assert_eq!(t.ctx(h).unwrap().params_blob, 5);
@@ -703,7 +892,7 @@ mod tests {
 
     #[test]
     fn handles_never_resolve_after_free_random() {
-        let mut t = Tables::new(caps(16)).unwrap();
+        let mut t = open(caps(16)).unwrap();
         let mut live: Vec<Handle> = Vec::new();
         let mut dead: Vec<Handle> = Vec::new();
         let mut s: u64 = 42;
