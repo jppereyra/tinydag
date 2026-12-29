@@ -58,8 +58,8 @@ pub trait Row: Bytes {
 macro_rules! impl_row {
     ($($t:ty),*) => {$(
         impl Row for $t {
-            fn generation(&self) -> u32 { self.generation }
-            fn set_generation(&mut self, g: u32) { self.generation = g; }
+            fn generation(&self) -> u32 { <$t>::generation(self) }
+            fn set_generation(&mut self, g: u32) { <$t>::set_generation(self, g) }
         }
     )*};
 }
@@ -528,7 +528,7 @@ mod tests {
         let run = t.alloc(Table::Run).unwrap();
         t.start_tasks(run, 2).unwrap();
         let h = t.task_handle(run, 1).unwrap();
-        t.task_mut(h).unwrap().generation = u32::MAX - 1;
+        t.task_mut(h).unwrap().set_generation(u32::MAX - 1);
         t.free_tasks(run).unwrap();
         assert_eq!(
             t.start_tasks(run, 2),
@@ -553,7 +553,7 @@ mod tests {
         let h2 = t.alloc(Table::Run).unwrap();
         assert_eq!(h2.idx, h.idx);
         assert_eq!(t.run(h2).unwrap().dag, 0);
-        assert_eq!(t.run(h2).unwrap().generation, 1);
+        assert_eq!(t.run(h2).unwrap().generation(), 1);
         assert_eq!(t.ctx(h2).unwrap().params_blob, 0);
     }
 
@@ -561,7 +561,7 @@ mod tests {
     fn slot_at_max_generation_is_retired() {
         let mut t = Tables::new(caps(2)).unwrap();
         let h = t.alloc(Table::Pipe).unwrap();
-        t.pipe_mut(h).unwrap().generation = u32::MAX;
+        t.pipe_mut(h).unwrap().set_generation(u32::MAX);
         let h = Handle {
             idx: h.idx,
             generation: u32::MAX,
