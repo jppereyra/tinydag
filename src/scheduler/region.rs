@@ -34,7 +34,7 @@ pub const ROW_SIZE: usize = 64;
 
 /// Bump this whenever a row layout changes on purpose, together with
 /// `PINNED_LAYOUT_HASH` in the tests.
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 
 macro_rules! u8_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
@@ -97,7 +97,9 @@ pub struct PipelineRow {
     pub overlap: Overlap,
     pub trigger: Trigger,
     pub lifecycle: Lifecycle,
-    pub _pad: [u8; 9],
+    /// 1 while the slot is allocated, 0 while it is on the free list.
+    pub occupied: u8,
+    pub _pad: [u8; 8],
 }
 
 /// One per live DAG `version_hash`.
@@ -110,7 +112,9 @@ pub struct DagSlot {
     pub pipeline: u32,
     pub n_nodes: u32,
     pub class: u8,
-    pub _pad: [u8; 15],
+    /// 1 while the slot is allocated, 0 while it is on the free list.
+    pub occupied: u8,
+    pub _pad: [u8; 14],
 }
 
 /// One per queued or running run.
@@ -132,7 +136,9 @@ pub struct RunRow {
     pub failed_node: u16,
     pub state: RunState,
     pub trigger: Trigger,
-    pub _pad: [u8; 4],
+    /// 1 while the slot is allocated, 0 while it is on the free list.
+    pub occupied: u8,
+    pub _pad: [u8; 3],
 }
 
 /// Parallel to `RunRow`, same index.
@@ -307,7 +313,8 @@ pub struct AllocState {
     pub free_head: u32,
     pub hwm: u32,
     pub live: u32,
-    pub _pad: u32,
+    /// Slots taken out of service for good (generation exhausted).
+    pub retired: u32,
 }
 
 /// The fixed part of chunk 0. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64` each)
@@ -355,16 +362,17 @@ macro_rules! fields {
     };
 }
 
-const PIPELINE_FIELDS: [(&str, usize, usize); 15] = fields!(PipelineRow:
+const PIPELINE_FIELDS: [(&str, usize, usize); 16] = fields!(PipelineRow:
     next_due_ms: u64, last_fire_ms: u64, dag: u32, generation: u32, q_head: u32, q_tail: u32,
     next: u32, active: u32, queued: u32, max_active: u32, max_queued: u32,
-    overlap: Overlap, trigger: Trigger, lifecycle: Lifecycle, _pad: [u8; 9]);
-const DAG_FIELDS: [(&str, usize, usize); 7] = fields!(DagSlot:
-    hash: [u8; 32], refs: u32, generation: u32, pipeline: u32, n_nodes: u32, class: u8, _pad: [u8; 15]);
-const RUN_FIELDS: [(&str, usize, usize); 14] = fields!(RunRow:
+    overlap: Overlap, trigger: Trigger, lifecycle: Lifecycle, occupied: u8, _pad: [u8; 8]);
+const DAG_FIELDS: [(&str, usize, usize); 8] = fields!(DagSlot:
+    hash: [u8; 32], refs: u32, generation: u32, pipeline: u32, n_nodes: u32, class: u8, occupied: u8,
+    _pad: [u8; 14]);
+const RUN_FIELDS: [(&str, usize, usize); 15] = fields!(RunRow:
     queued_ms: u64, started_ms: u64, run_id: [u8; 16], pipeline: u32, dag: u32,
     task_base: u32, generation: u32, next: u32, remaining: u16, live: u16, failed_node: u16,
-    state: RunState, trigger: Trigger, _pad: [u8; 4]);
+    state: RunState, trigger: Trigger, occupied: u8, _pad: [u8; 3]);
 const CTX_FIELDS: [(&str, usize, usize); 5] = fields!(RunCtxRow:
     scheduled_ms: u64, upstream_run_id: [u8; 16], upstream_pipeline: u32, params_blob: u32,
     _pad: [u8; 32]);
@@ -385,7 +393,7 @@ const PERSIST_FIELDS: [(&str, usize, usize); 3] = fields!(PersistLine:
 const COLD_FIELDS: [(&str, usize, usize); 2] = fields!(ColdLine:
     cold_durable_seq: u64, _pad: [u8; 56]);
 const ALLOC_STATE_FIELDS: [(&str, usize, usize); 4] = fields!(AllocState:
-    free_head: u32, hwm: u32, live: u32, _pad: u32);
+    free_head: u32, hwm: u32, live: u32, retired: u32);
 
 /// `epoch[]` then `prev_epoch[]`, one `u64` per chunk each. Sizes are per element (the
 /// arrays scale with `n_chunks`), and both start from `EPOCHS_OFFSET`, so the
@@ -449,7 +457,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0xd128_d248_62e6_ecdd;
+    const PINNED_LAYOUT_HASH: u64 = 0x250b_70e2_b0b1_40c8;
 
     #[test]
     fn layout_hash_is_pinned() {
