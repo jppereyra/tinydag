@@ -147,6 +147,22 @@ pub struct RunCtxRow {
 }
 
 /// One per (run, node); a run's tasks are one contiguous block.
+///
+/// A row's generation can be read from anywhere:
+///
+/// ```
+/// use zerocopy::FromZeros;
+/// let r = tinydag::scheduler::region::TaskRow::new_zeroed();
+/// assert_eq!(r.generation(), 0);
+/// ```
+///
+/// but only the tables can change it. This must not compile outside the crate:
+///
+/// ```compile_fail
+/// use zerocopy::FromZeros;
+/// let mut r = tinydag::scheduler::region::TaskRow::new_zeroed();
+/// r.set_generation(1);
+/// ```
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct TaskRow {
@@ -294,9 +310,9 @@ pub struct AllocState {
     pub _pad: u32,
 }
 
-/// The fixed part of chunk 0. Its own member offsets are pinned by the const asserts
-/// below, not by `LAYOUT_HASH`; the hash covers each member struct's fields. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64`
-/// each) follow at `EPOCHS_OFFSET`.
+/// The fixed part of chunk 0. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64` each)
+/// follow at `EPOCHS_OFFSET`. Its own member offsets are pinned by the const asserts
+/// below, not by `LAYOUT_HASH`; the hash covers each member struct's fields.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
 pub struct Chunk0 {
@@ -372,10 +388,15 @@ const ALLOC_STATE_FIELDS: [(&str, usize, usize); 4] = fields!(AllocState:
     free_head: u32, hwm: u32, live: u32, _pad: u32);
 
 /// `epoch[]` then `prev_epoch[]`, one `u64` per chunk each. Sizes are per element (the
-/// arrays scale with `n_chunks`); the order and element size are what the hash pins.
+/// arrays scale with `n_chunks`), and both start from `EPOCHS_OFFSET`, so the
+/// arrangement (two whole arrays, `prev_epoch` after `epoch`) is pinned through the names.
 const EPOCH_FIELDS: [(&str, usize, usize); 2] = [
-    ("Chunk0.epoch", EPOCHS_OFFSET, size_of::<u64>()),
-    ("Chunk0.prev_epoch", EPOCHS_OFFSET, size_of::<u64>()),
+    ("Chunk0.epoch[0..n_chunks]", EPOCHS_OFFSET, size_of::<u64>()),
+    (
+        "Chunk0.prev_epoch[n_chunks..2*n_chunks]",
+        EPOCHS_OFFSET,
+        size_of::<u64>(),
+    ),
 ];
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -428,7 +449,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0x98fd_c96d_2e6f_08da;
+    const PINNED_LAYOUT_HASH: u64 = 0xd128_d248_62e6_ecdd;
 
     #[test]
     fn layout_hash_is_pinned() {
