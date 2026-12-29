@@ -379,6 +379,30 @@ impl Tables {
         Ok(())
     }
 
+    /// The whole region, chunk 0 included.
+    #[cfg(test)]
+    fn region_bytes(&self) -> &[u8] {
+        &self.map
+    }
+
+    /// Builds `Tables` over a copy of `bytes`, trusting them completely: no validation,
+    /// no semantic pass, no generation bumps. Phase 7 replaces this with a validated
+    /// restore; this only pins "allocator state lives in the region". Task blocks start
+    /// empty (their allocator moves into the region in slice 5b).
+    #[cfg(test)]
+    fn reopen_from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let mut map = MmapMut::map_anon(bytes.len())?;
+        map.copy_from_slice(bytes);
+        let hdr = Chunk0::ref_from_bytes(&map[..size_of::<Chunk0>()]).expect("chunk 0");
+        let offsets = TABLES.map(|t| hdr.tables[t as usize].offset as usize);
+        let task_cap = hdr.tables[Table::Task as usize].cap;
+        Ok(Self {
+            map,
+            offsets,
+            blocks: BlockAlloc::new(task_cap),
+        })
+    }
+
     /// True while slot `idx` of a Pipe/Dag/Run table is allocated.
     fn slot_live(&self, t: Table, idx: u32) -> bool {
         idx < self.hdr().alloc[t as usize].hwm && self.occupied(t, idx)
@@ -633,12 +657,16 @@ mod tests {
             t.start_tasks(h, 3).unwrap();
             h
         };
-        let paths: [(&str, Setup, Op); 9] = [
-            // Only alloc(Run) writes row bytes (task_base). Allocating a pipe or dag slot
-            // changes allocator state only, which is not in the region until AllocState
-            // is wired into chunk 0.
-            ("alloc", none, |t, _| {
+        let paths: [(&str, Setup, Op); 11] = [
+            // alloc and free write the row (`occupied`, the free link, the generation).
+            ("alloc_run", none, |t, _| {
                 (Table::Run, t.alloc(Table::Run).unwrap().idx)
+            }),
+            ("alloc_pipe", none, |t, _| {
+                (Table::Pipe, t.alloc(Table::Pipe).unwrap().idx)
+            }),
+            ("alloc_dag", none, |t, _| {
+                (Table::Dag, t.alloc(Table::Dag).unwrap().idx)
             }),
             (
                 "free",
@@ -709,6 +737,204 @@ mod tests {
         assert_eq!(t.epochs()[chunk_of(&t, Table::Pipe, p.idx)], seq);
         assert_eq!(t.epochs()[chunk_of(&t, Table::Dag, d.idx)], first);
         assert_eq!(t.epochs()[0], 0, "chunk 0 is not stamped by row writes");
+    }
+
+    const SLOT_TABLES: [Table; 3] = [Table::Pipe, Table::Dag, Table::Run];
+
+    /// Walks the free list of `table`; panics on a cycle.
+    fn free_list(t: &Tables, table: Table) -> Vec<u32> {
+        let cap = t.hdr().tables[table as usize].cap as usize;
+        let mut out = Vec::new();
+        let mut i = t.hdr().alloc[table as usize].free_head;
+        while i != NONE_U32 {
+            assert!(out.len() < cap, "free list of {table:?} has a cycle");
+            out.push(i);
+            i = t.free_link(table, i);
+        }
+        out
+    }
+
+    /// Region allocator state agrees with itself and with `live` (the model).
+    fn check_alloc_invariants(t: &Tables, table: Table, live: &[Handle]) {
+        let a = t.hdr().alloc[table as usize];
+        assert_eq!(a.live as usize, live.len(), "live count");
+        let list = free_list(t, table);
+        let mut seen = vec![false; a.hwm as usize];
+        for &i in &list {
+            assert!(i < a.hwm, "free slot {i} above hwm");
+            assert!(!seen[i as usize], "slot {i} twice on the free list");
+            seen[i as usize] = true;
+            assert!(
+                !t.occupied(table, i),
+                "slot {i} on the free list but occupied"
+            );
+        }
+        assert_eq!(
+            list.len() as u32 + a.live + a.retired,
+            a.hwm,
+            "list + live + retired"
+        );
+        let occupied = (0..a.hwm).filter(|&i| t.occupied(table, i)).count();
+        assert_eq!(occupied, live.len(), "occupied rows == live handles");
+        for &h in live {
+            assert!(t.is_current(table, h));
+        }
+    }
+
+    /// Random alloc/free against a model, checking the region state at every step.
+    #[test]
+    fn random_ops_keep_region_alloc_state_consistent() {
+        for seed in [1u64, 7, 0x9e37_79b9_7f4a_7c15, 12_345, u64::MAX] {
+            for cap in [1u32, 2, 64] {
+                for table in SLOT_TABLES {
+                    let mut t = open(caps(cap)).unwrap();
+                    let mut model: Vec<Handle> = Vec::new();
+                    let mut s = seed;
+                    for _ in 0..500 {
+                        s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let r = (s >> 33) as u32;
+                        if r.is_multiple_of(2) || model.is_empty() {
+                            match t.alloc(table) {
+                                Ok(h) => {
+                                    assert!(h.idx < cap);
+                                    assert!(model.iter().all(|m| m.idx != h.idx));
+                                    model.push(h);
+                                }
+                                Err(e) => {
+                                    assert_eq!(model.len() as u32, cap);
+                                    assert_eq!(e, AllocError::Capacity { cap });
+                                }
+                            }
+                        } else {
+                            let h = model.swap_remove((r as usize / 2) % model.len());
+                            t.free(table, h).unwrap();
+                            assert!(!t.is_current(table, h));
+                        }
+                        check_alloc_invariants(&t, table, &model);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A reopened region must carry on exactly where the original was: live handles
+    /// resolve, stale ones don't, and every next `alloc` matches.
+    #[test]
+    fn reopen_from_bytes_continues_allocation() {
+        let mut t = open(caps(16)).unwrap();
+        let mut live: Vec<(Table, Handle)> = Vec::new();
+        let mut stale: Vec<(Table, Handle)> = Vec::new();
+        let mut s = 42u64;
+        for _ in 0..300 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let r = (s >> 33) as usize;
+            let table = SLOT_TABLES[r % 3];
+            if r % 5 < 3 {
+                if let Ok(h) = t.alloc(table) {
+                    live.push((table, h));
+                }
+            } else if !live.is_empty() {
+                let (tb, h) = live.swap_remove(r % live.len());
+                t.free(tb, h).unwrap();
+                stale.push((tb, h));
+            }
+        }
+        let mut r = Tables::reopen_from_bytes(t.region_bytes()).unwrap();
+        for &(tb, h) in &live {
+            assert!(r.is_current(tb, h), "live {tb:?} {h:?} lost on reopen");
+        }
+        for &(tb, h) in &stale {
+            assert_eq!(r.is_current(tb, h), t.is_current(tb, h));
+        }
+        for table in SLOT_TABLES {
+            loop {
+                let (a, b) = (t.alloc(table), r.alloc(table));
+                assert_eq!(a, b, "next alloc of {table:?} differs after reopen");
+                if a.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn freed_row_holds_only_link_and_generation() {
+        let mut t = open(caps(4)).unwrap();
+        for table in SLOT_TABLES {
+            let a = t.alloc(table).unwrap();
+            let b = t.alloc(table).unwrap();
+            match table {
+                Table::Pipe => t.pipe_mut(b).unwrap().max_active = 7,
+                Table::Dag => t.dag_mut(b).unwrap().n_nodes = 7,
+                _ => t.run_mut(b).unwrap().remaining = 7,
+            }
+            t.free(table, a).unwrap();
+            t.free(table, b).unwrap();
+            assert_eq!(t.free_link(table, b.idx), a.idx);
+            assert_eq!(t.generation_of(table, b.idx), b.generation + 1);
+            // Clear the two fields the free path writes; nothing else may be set.
+            let mut buf = [0u64; ROW_SIZE / 8];
+            buf.as_mut_bytes().copy_from_slice(t.bytes(table, b.idx));
+            let bytes = buf.as_mut_bytes();
+            match table {
+                Table::Pipe => {
+                    let r = row_mut::<PipelineRow>(bytes);
+                    r.next = 0;
+                    r.set_generation(0);
+                }
+                Table::Dag => {
+                    let r = row_mut::<DagSlot>(bytes);
+                    r.refs = 0;
+                    r.set_generation(0);
+                }
+                _ => {
+                    let r = row_mut::<RunRow>(bytes);
+                    r.next = 0;
+                    r.set_generation(0);
+                }
+            }
+            assert!(
+                bytes.iter().all(|&x| x == 0),
+                "{table:?}: freed row keeps data"
+            );
+        }
+    }
+
+    #[test]
+    fn full_table_leaves_alloc_state_unchanged() {
+        let mut t = open(caps(1)).unwrap();
+        for table in SLOT_TABLES {
+            t.alloc(table).unwrap();
+            let before = t.region_bytes().to_vec();
+            assert_eq!(t.alloc(table), Err(AllocError::Capacity { cap: 1 }));
+            assert!(
+                t.region_bytes() == before.as_slice(),
+                "{table:?}: full alloc wrote"
+            );
+        }
+    }
+
+    #[test]
+    fn double_free_changes_no_bytes() {
+        let mut t = open(caps(2)).unwrap();
+        for table in SLOT_TABLES {
+            let h = t.alloc(table).unwrap();
+            t.free(table, h).unwrap();
+            let before = t.region_bytes().to_vec();
+            assert_eq!(t.free(table, h), Err(AllocError::NotLive { idx: h.idx }));
+            assert!(
+                t.region_bytes() == before.as_slice(),
+                "{table:?}: double free wrote"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "region write outside a tick")]
+    fn alloc_outside_a_tick_panics() {
+        let mut t = Tables::new(caps(1)).unwrap();
+        let _ = t.alloc(Table::Pipe);
     }
 
     fn caps(n: u32) -> Caps {
