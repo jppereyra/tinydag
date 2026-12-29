@@ -978,6 +978,244 @@ mod tests {
         let _ = t.alloc(Table::Pipe);
     }
 
+    // ---- task blocks in the region (slice 5b) ----
+
+    fn tables_tc(runs: u32, task: u32) -> Tables {
+        open(Caps {
+            pipe: 1,
+            dag: 1,
+            run: runs,
+            task,
+        })
+        .unwrap()
+    }
+
+    /// A new run with a block for `nodes` tasks: `(run, base)`.
+    fn start(t: &mut Tables, nodes: usize) -> Result<(Handle, u32), TaskError> {
+        let run = t.alloc(Table::Run).unwrap();
+        t.start_tasks(run, nodes).map(|base| (run, base))
+    }
+
+    /// Every free-listed block of every class: `(class, start)`. Panics on a cycle.
+    fn free_blocks(t: &Tables) -> Vec<(usize, u32)> {
+        let cap = t.hdr().tables[Table::Task as usize].cap as usize;
+        let mut out = Vec::new();
+        for c in 0..BLOCK_CLASSES {
+            let mut i = t.hdr().blocks.class_head[c];
+            while i != NONE_U32 {
+                assert!(out.len() <= cap, "class {c} free list has a cycle");
+                out.push((c, i));
+                i = row::<TaskRow>(t.bytes(Table::Task, i)).run;
+            }
+        }
+        out
+    }
+
+    /// Block allocator state in the region agrees with itself and with the live runs.
+    fn check_block_invariants(t: &Tables, live: &[Handle]) {
+        let a = t.hdr().alloc[Table::Task as usize];
+        let free = free_blocks(t);
+        let mut spans: Vec<(u32, u32, bool)> = Vec::new(); // (start, end, is_free)
+        for &(c, start) in &free {
+            spans.push((start, start + class_rows(c), true));
+        }
+        let mut live_rows = 0;
+        for &run in live {
+            assert!(t.is_current(Table::Run, run));
+            if let Some(base) = t.task_base(run.idx) {
+                let rows = t.task_block_rows(run.idx);
+                live_rows += rows;
+                spans.push((base, base + rows, false));
+            }
+        }
+        let free_rows: u32 = free.iter().map(|&(c, _)| class_rows(c)).sum();
+        assert_eq!(a.live, live_rows, "live rows == sum over live runs");
+        assert_eq!(
+            a.hwm,
+            free_rows + a.live + a.retired,
+            "hwm == free + live + retired"
+        );
+        spans.sort();
+        for w in spans.windows(2) {
+            assert!(
+                w[0].1 <= w[1].0,
+                "blocks overlap: {:?} and {:?}",
+                w[0],
+                w[1]
+            );
+        }
+        for &(_, end, _) in &spans {
+            assert!(end <= a.hwm, "block ends above hwm");
+        }
+    }
+
+    #[test]
+    fn blocks_bump_and_do_not_overlap() {
+        let mut t = tables_tc(4, 100);
+        assert_eq!(start(&mut t, 3).unwrap().1, 0); // 4 rows
+        assert_eq!(start(&mut t, 1).unwrap().1, 4); // 1 row
+        assert_eq!(start(&mut t, 5).unwrap().1, 5); // 8 rows
+        assert_eq!(t.hdr().alloc[Table::Task as usize].hwm, 13);
+    }
+
+    #[test]
+    fn block_reuse_within_class_only() {
+        let mut t = tables_tc(4, 100);
+        let (x, xb) = start(&mut t, 4).unwrap();
+        t.free_tasks(x).unwrap();
+        assert_ne!(
+            start(&mut t, 2).unwrap().1,
+            xb,
+            "class 1 must not take a class-2 block"
+        );
+        assert_eq!(
+            start(&mut t, 3).unwrap().1,
+            xb,
+            "class 2 reuses the freed block"
+        );
+    }
+
+    #[test]
+    fn block_free_list_is_lifo_per_class() {
+        let mut t = tables_tc(8, 100);
+        let b: Vec<(Handle, u32)> = (0..3).map(|_| start(&mut t, 2).unwrap()).collect();
+        t.free_tasks(b[0].0).unwrap();
+        t.free_tasks(b[2].0).unwrap();
+        assert_eq!(start(&mut t, 2).unwrap().1, b[2].1);
+        assert_eq!(start(&mut t, 2).unwrap().1, b[0].1);
+    }
+
+    #[test]
+    fn block_capacity_and_stranded() {
+        let mut t = tables_tc(8, 6);
+        start(&mut t, 4).unwrap();
+        let e = TaskError::Block(BlockError::Capacity { cap: 6 });
+        assert_eq!(start(&mut t, 4).unwrap_err(), e);
+        let mut t = tables_tc(8, 4);
+        let ones: Vec<(Handle, u32)> = (0..4).map(|_| start(&mut t, 1).unwrap()).collect();
+        for &(run, _) in &ones {
+            t.free_tasks(run).unwrap();
+        }
+        let e = TaskError::Block(BlockError::Stranded {
+            need: 2,
+            free_rows: 4,
+        });
+        assert_eq!(start(&mut t, 2).unwrap_err(), e);
+        assert_eq!(start(&mut t, 1).unwrap().1, 3, "same class still reuses");
+    }
+
+    #[test]
+    fn largest_run_fits_exactly() {
+        let mut t = tables_tc(2, super::super::region::MAX_NODES_PER_RUN as u32);
+        assert_eq!(
+            start(&mut t, super::super::region::MAX_NODES_PER_RUN)
+                .unwrap()
+                .1,
+            0
+        );
+        assert!(start(&mut t, 1).is_err());
+    }
+
+    #[test]
+    fn retired_block_counts_rows_and_is_never_reused() {
+        let mut t = tables_tc(4, 4);
+        let (run, base) = start(&mut t, 2).unwrap();
+        t.set_generation_of(Table::Task, base + 1, u32::MAX - 1);
+        t.free_tasks(run).unwrap();
+        let a = t.hdr().alloc[Table::Task as usize];
+        assert_eq!((a.retired, a.live, a.hwm), (2, 0, 2), "retired counts rows");
+        assert_eq!(
+            t.hdr().blocks.class_head[1],
+            NONE_U32,
+            "retired block is not listed"
+        );
+        check_block_invariants(&t, &[run]);
+        assert_eq!(start(&mut t, 2).unwrap().1, 2);
+        assert!(start(&mut t, 2).is_err());
+    }
+
+    /// A free block's link can equal a live run's index; only the range check in
+    /// `task_row_live` keeps that row from looking live.
+    #[test]
+    fn free_link_equal_to_a_live_run_is_not_live() {
+        let mut t = tables_tc(4, 16);
+        let (a, a_base) = start(&mut t, 1).unwrap(); // run idx 0, block 0
+        let (b, b_base) = start(&mut t, 1).unwrap(); // run idx 1, block 1
+        assert_eq!((a.idx, a_base, b_base), (0, 0, 1));
+        t.free_tasks(a).unwrap(); // class 0 list: 0
+        t.free_tasks(b).unwrap(); // class 0 list: 1 -> 0; row 1's link is 0 == a.idx
+        t.start_tasks(a, 2).unwrap(); // run 0 live again, with a block elsewhere
+        assert_eq!(row::<TaskRow>(t.bytes(Table::Task, 1)).run, a.idx);
+        let h = Handle {
+            idx: 1,
+            generation: t.generation_of(Table::Task, 1),
+        };
+        assert!(
+            !t.is_current(Table::Task, h),
+            "free row with link == live run"
+        );
+        check_block_invariants(&t, &[a, b]);
+    }
+
+    /// Random start/free over runs, checking the region block state at every step.
+    #[test]
+    fn random_blocks_keep_region_state_consistent() {
+        for seed in [1u64, 99, 0xdead_beef] {
+            let mut t = tables_tc(64, 512);
+            let mut live: Vec<Handle> = Vec::new();
+            let mut s = seed;
+            for _ in 0..1_500 {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let r = (s >> 33) as usize;
+                if r.is_multiple_of(3) && !live.is_empty() {
+                    let run = live.swap_remove(r % live.len());
+                    t.free(Table::Run, run).unwrap(); // frees the block too
+                } else if live.len() < 64 {
+                    let run = t.alloc(Table::Run).unwrap();
+                    if t.start_tasks(run, 1 + r % 64).is_ok() {
+                        live.push(run);
+                    } else {
+                        t.free(Table::Run, run).unwrap();
+                    }
+                }
+                check_block_invariants(&t, &live);
+            }
+        }
+    }
+
+    /// Reopen with task blocks: live task handles resolve and every next block matches.
+    #[test]
+    fn reopen_from_bytes_continues_block_allocation() {
+        let mut t = tables_tc(32, 256);
+        let mut live: Vec<Handle> = Vec::new();
+        let mut s = 7u64;
+        for _ in 0..200 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let r = (s >> 33) as usize;
+            if r.is_multiple_of(3) && !live.is_empty() {
+                let run = live.swap_remove(r % live.len());
+                t.free(Table::Run, run).unwrap();
+            } else if live.len() < 16 {
+                let run = t.alloc(Table::Run).unwrap();
+                if t.start_tasks(run, 1 + r % 16).is_ok() {
+                    live.push(run);
+                } else {
+                    t.free(Table::Run, run).unwrap();
+                }
+            }
+        }
+        let mut r = Tables::reopen_from_bytes(t.region_bytes()).unwrap();
+        for &run in &live {
+            let h = t.task_handle(run, 0).unwrap();
+            assert_eq!(r.task_handle(run, 0), Some(h));
+        }
+        check_block_invariants(&r, &live);
+        for nodes in [1usize, 3, 1, 9, 2, 16, 1] {
+            let (a, b) = (start(&mut t, nodes), start(&mut r, nodes));
+            assert_eq!(a, b, "next block for {nodes} nodes differs after reopen");
+        }
+    }
+
     fn caps(n: u32) -> Caps {
         Caps {
             pipe: n,
@@ -1143,6 +1381,12 @@ mod tests {
         t.task_mut(h).unwrap().retries_used = 7;
         t.free_tasks(run).unwrap();
         assert!(t.task(h).is_none());
+        let r = row::<RunRow>(t.bytes(Table::Run, run.idx));
+        assert_eq!(
+            (r.task_base, r.task_class),
+            (NONE_U32, 0),
+            "free_tasks resets both"
+        );
         assert_eq!(t.free_tasks(run), Err(TaskError::NoBlock));
         let base = t.start_tasks(run, 2).unwrap();
         let h2 = t.task_handle(run, 1).unwrap();
