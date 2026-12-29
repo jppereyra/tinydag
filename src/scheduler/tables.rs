@@ -25,10 +25,10 @@ use memmap2::MmapMut;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use super::alloc::AllocError;
-use super::blocks::{BlockAlloc, BlockError};
+use super::blocks::{BlockError, class_of, class_rows};
 use super::region::{
-    AllocState, Chunk0, DagSlot, EPOCHS_OFFSET, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE,
-    RunCtxRow, RunRow, StaticHeader, TableDesc, TaskRow, chunk0_len,
+    AllocState, BLOCK_CLASSES, Chunk0, DagSlot, EPOCHS_OFFSET, NONE_U16, NONE_U32, PipelineRow,
+    ROW_SIZE, RunCtxRow, RunRow, StaticHeader, TableDesc, TaskRow, chunk0_len,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -118,8 +118,6 @@ fn round_up(n: usize, a: usize) -> usize {
 pub struct Tables {
     map: MmapMut,
     offsets: [usize; 5],
-    /// Task rows. Pipe/Dag/Run allocator state lives in the region (`hdr().alloc`).
-    blocks: BlockAlloc,
 }
 
 impl Tables {
@@ -142,11 +140,7 @@ impl Tables {
         );
         let n_chunks = total / CHUNK_SIZE;
         let map = MmapMut::map_anon(total)?;
-        let mut t = Self {
-            map,
-            offsets,
-            blocks: BlockAlloc::new(caps.task),
-        };
+        let mut t = Self { map, offsets };
         let hdr = t.hdr_mut();
         // `boot` is filled in by the loop once it has a boot id; 0 means "never booted",
         // so a restore check must not treat it as a real id.
@@ -162,6 +156,7 @@ impl Tables {
                 ..AllocState::default()
             };
         }
+        hdr.blocks.class_head = [NONE_U32; BLOCK_CLASSES];
         Ok(t)
     }
 
@@ -319,9 +314,32 @@ impl Tables {
         if self.task_base(run.idx).is_some() {
             return Err(TaskError::AlreadyStarted);
         }
-        let block = self.blocks.alloc(nodes)?;
-        row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx)).task_base = block.start;
-        for i in 0..block.rows() {
+        let class = class_of(nodes)?;
+        let rows = class_rows(class);
+        let a = self.hdr().alloc[Table::Task as usize];
+        let cap = self.hdr().tables[Table::Task as usize].cap;
+        let head = self.hdr().blocks.class_head[class];
+        let (start, next_head) = if head != NONE_U32 {
+            // A free block links to the next one through its first row's `run`.
+            (head, row::<TaskRow>(self.bytes(Table::Task, head)).run)
+        } else if cap - a.hwm >= rows {
+            (a.hwm, NONE_U32)
+        } else {
+            let free_rows = a.hwm - a.live - a.retired;
+            return Err(TaskError::from(if free_rows + (cap - a.hwm) >= rows {
+                BlockError::Stranded {
+                    need: rows,
+                    free_rows,
+                }
+            } else {
+                BlockError::Capacity { cap }
+            }));
+        };
+        // Rows first (stamped, so tick-asserted), then the header.
+        let r = row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx));
+        r.task_base = start;
+        r.task_class = class as u8;
+        for i in 0..rows {
             let r = row_mut::<TaskRow>(self.bytes_mut(Table::Task, block.start + i));
             r.run = run.idx;
             r.node = if (i as usize) < nodes {
@@ -330,7 +348,14 @@ impl Tables {
                 NONE_U16
             };
         }
-        Ok(block.start)
+        let hdr = self.hdr_mut();
+        if head != NONE_U32 {
+            hdr.blocks.class_head[class] = next_head;
+        } else {
+            hdr.alloc[Table::Task as usize].hwm += rows;
+        }
+        hdr.alloc[Table::Task as usize].live += rows;
+        Ok(start)
     }
 
     /// Handle for task row `node` of `run`, while the run and its block are live.
@@ -339,7 +364,7 @@ impl Tables {
             return None;
         }
         let base = self.task_base(run.idx)?;
-        let rows = self.blocks.rows_at(base)?;
+        let rows = self.task_block_rows(run.idx);
         if node == NONE_U16 || u32::from(node) >= rows {
             return None;
         }
@@ -358,10 +383,8 @@ impl Tables {
             return Err(TaskError::StaleRun);
         }
         let base = self.task_base(run.idx).ok_or(TaskError::NoBlock)?;
-        let rows = self
-            .blocks
-            .rows_at(base)
-            .expect("task_base names a live block");
+        let class = row::<RunRow>(self.bytes(Table::Run, run.idx)).task_class as usize;
+        let rows = class_rows(class);
         let mut exhausted = false;
         for idx in base..base + rows {
             let g = self.generation_of(Table::Task, idx);
@@ -370,12 +393,22 @@ impl Tables {
             exhausted |= next == u32::MAX;
             self.set_generation_of(Table::Task, idx, next);
         }
-        if exhausted {
-            self.blocks.retire(base)?;
-        } else {
-            self.blocks.free(base)?;
+        if !exhausted {
+            // The rows are zeroed above; only the first row's link is set.
+            let head = self.hdr().blocks.class_head[class];
+            row_mut::<TaskRow>(self.bytes_mut(Table::Task, base)).run = head;
         }
-        row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx)).task_base = NONE_U32;
+        let r = row_mut::<RunRow>(self.bytes_mut(Table::Run, run.idx));
+        r.task_base = NONE_U32;
+        r.task_class = 0;
+        let hdr = self.hdr_mut();
+        let a = &mut hdr.alloc[Table::Task as usize];
+        a.live -= rows;
+        if exhausted {
+            a.retired += rows; // counted in rows, not blocks
+        } else {
+            hdr.blocks.class_head[class] = base;
+        }
         Ok(())
     }
 
@@ -387,20 +420,14 @@ impl Tables {
 
     /// Builds `Tables` over a copy of `bytes`, trusting them completely: no validation,
     /// no semantic pass, no generation bumps. Phase 7 replaces this with a validated
-    /// restore; this only pins "allocator state lives in the region". Task blocks start
-    /// empty (their allocator moves into the region in slice 5b).
+    /// restore; this only pins "allocator state lives in the region".
     #[cfg(test)]
     fn reopen_from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let mut map = MmapMut::map_anon(bytes.len())?;
         map.copy_from_slice(bytes);
         let hdr = Chunk0::ref_from_bytes(&map[..size_of::<Chunk0>()]).expect("chunk 0");
         let offsets = TABLES.map(|t| hdr.tables[t as usize].offset as usize);
-        let task_cap = hdr.tables[Table::Task as usize].cap;
-        Ok(Self {
-            map,
-            offsets,
-            blocks: BlockAlloc::new(task_cap),
-        })
+        Ok(Self { map, offsets })
     }
 
     /// True while slot `idx` of a Pipe/Dag/Run table is allocated.
@@ -458,9 +485,23 @@ impl Tables {
         (base != NONE_U32).then_some(base)
     }
 
+    /// Rows in the run's task block. Only meaningful while `task_base` is set: class 0
+    /// is a real class (1 row), so `task_class == 0` alone does not mean "no block".
+    fn task_block_rows(&self, run_idx: u32) -> u32 {
+        debug_assert!(
+            self.task_base(run_idx).is_some(),
+            "class read without a block"
+        );
+        class_rows(row::<RunRow>(self.bytes(Table::Run, run_idx)).task_class as usize)
+    }
+
     /// A task row is live while it sits inside its run's live block.
+    ///
+    /// A free block's first row holds a free-list link in `run`, which can equal a live
+    /// run's index. Only the range check below keeps such a row from looking live; it is
+    /// correct because blocks never overlap.
     fn task_row_live(&self, idx: u32) -> bool {
-        if idx >= self.blocks.cap() {
+        if idx >= self.hdr().tables[Table::Task as usize].cap {
             return false;
         }
         let task = row::<TaskRow>(self.bytes(Table::Task, idx));
@@ -473,7 +514,7 @@ impl Tables {
         }
         match self.task_base(run) {
             Some(base) => {
-                let rows = self.blocks.rows_at(base).unwrap_or(0);
+                let rows = self.task_block_rows(run);
                 base <= idx && idx < base + rows
             }
             None => false,
