@@ -24,11 +24,11 @@ use std::io;
 use memmap2::MmapMut;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use super::alloc::{AllocError, SlotAlloc};
+use super::alloc::AllocError;
 use super::blocks::{BlockAlloc, BlockError};
 use super::region::{
-    Chunk0, DagSlot, EPOCHS_OFFSET, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE, RunCtxRow, RunRow,
-    StaticHeader, TableDesc, TaskRow, chunk0_len,
+    AllocState, Chunk0, DagSlot, EPOCHS_OFFSET, NONE_U16, NONE_U32, PipelineRow, ROW_SIZE,
+    RunCtxRow, RunRow, StaticHeader, TableDesc, TaskRow, chunk0_len,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -118,9 +118,7 @@ fn round_up(n: usize, a: usize) -> usize {
 pub struct Tables {
     map: MmapMut,
     offsets: [usize; 5],
-    /// The `Ctx` entry has cap 0 and is never used.
-    allocs: [SlotAlloc; 5],
-    /// Task rows; the `Task` entry in `allocs` has cap 0 and is never used.
+    /// Task rows. Pipe/Dag/Run allocator state lives in the region (`hdr().alloc`).
     blocks: BlockAlloc,
 }
 
@@ -144,16 +142,9 @@ impl Tables {
         );
         let n_chunks = total / CHUNK_SIZE;
         let map = MmapMut::map_anon(total)?;
-        let allocs = TABLES.map(|t| {
-            SlotAlloc::new(match t {
-                Table::Ctx | Table::Task => 0,
-                _ => caps.get(t),
-            })
-        });
         let mut t = Self {
             map,
             offsets,
-            allocs,
             blocks: BlockAlloc::new(caps.task),
         };
         let hdr = t.hdr_mut();
@@ -165,6 +156,10 @@ impl Tables {
                 offset: offsets[i] as u64,
                 cap: caps.get(*tab),
                 row_size: ROW_SIZE as u32,
+            };
+            hdr.alloc[i] = AllocState {
+                free_head: NONE_U32,
+                ..AllocState::default()
             };
         }
         Ok(t)
@@ -238,7 +233,29 @@ impl Tables {
             !matches!(t, Table::Ctx | Table::Task),
             "use the run for ctx/task rows"
         );
-        let idx = self.allocs[t as usize].alloc()?;
+        let st = self.hdr().alloc[t as usize];
+        let idx = if st.free_head != NONE_U32 {
+            st.free_head
+        } else if st.hwm < self.hdr().tables[t as usize].cap {
+            st.hwm
+        } else {
+            return Err(AllocError::Capacity {
+                cap: self.hdr().tables[t as usize].cap,
+            });
+        };
+        // Row first (stamped, so it asserts an open tick), then the header.
+        let next_free = if idx == st.free_head {
+            let link = self.free_link(t, idx);
+            self.set_free_link(t, idx, 0);
+            link
+        } else {
+            st.free_head
+        };
+        self.set_occupied(t, idx, true);
+        let a = &mut self.hdr_mut().alloc[t as usize];
+        a.free_head = next_free;
+        a.hwm = a.hwm.max(idx + 1);
+        a.live += 1;
         let generation = self.generation_of(t, idx);
         if t == Table::Run {
             row_mut::<RunRow>(self.bytes_mut(t, idx)).task_base = NONE_U32;
@@ -265,22 +282,30 @@ impl Tables {
         }
         match h.generation.checked_add(1) {
             Some(next) => {
+                // The row is zeroed above (so `occupied` is 0); only the link is set.
                 self.set_generation_of(t, h.idx, next);
-                self.allocs[t as usize].free(h.idx)
+                let head = self.hdr().alloc[t as usize].free_head;
+                self.set_free_link(t, h.idx, head);
+                let a = &mut self.hdr_mut().alloc[t as usize];
+                a.free_head = h.idx;
+                a.live -= 1;
             }
             None => {
                 // Leave the generation at MAX; the slot is never handed out again.
                 self.set_generation_of(t, h.idx, u32::MAX);
-                self.allocs[t as usize].retire(h.idx)
+                let a = &mut self.hdr_mut().alloc[t as usize];
+                a.retired += 1;
+                a.live -= 1;
             }
         }
+        Ok(())
     }
 
     /// True while `h` names a live slot with the same generation.
     pub fn is_current(&self, t: Table, h: Handle) -> bool {
         let live = match t {
             Table::Task => self.task_row_live(h.idx),
-            _ => self.allocs[t as usize].is_live(h.idx),
+            _ => self.slot_live(t, h.idx),
         };
         live && self.generation_of(t, h.idx) == h.generation
     }
@@ -354,6 +379,56 @@ impl Tables {
         Ok(())
     }
 
+    /// True while slot `idx` of a Pipe/Dag/Run table is allocated.
+    fn slot_live(&self, t: Table, idx: u32) -> bool {
+        idx < self.hdr().alloc[t as usize].hwm && self.occupied(t, idx)
+    }
+
+    fn occupied(&self, t: Table, idx: u32) -> bool {
+        let b = self.bytes(t, idx);
+        1 == match t {
+            Table::Pipe => row::<PipelineRow>(b).occupied,
+            Table::Dag => row::<DagSlot>(b).occupied,
+            Table::Run => row::<RunRow>(b).occupied,
+            _ => unreachable!("only pipe/dag/run slots are allocated one by one"),
+        }
+    }
+
+    fn set_occupied(&mut self, t: Table, idx: u32, v: bool) {
+        let v = u8::from(v);
+        let b = self.bytes_mut(t, idx);
+        match t {
+            Table::Pipe => row_mut::<PipelineRow>(b).occupied = v,
+            Table::Dag => row_mut::<DagSlot>(b).occupied = v,
+            Table::Run => row_mut::<RunRow>(b).occupied = v,
+            _ => unreachable!("only pipe/dag/run slots are allocated one by one"),
+        }
+    }
+
+    /// The free-list link of a *free* slot. It reuses a field that means nothing while
+    /// the slot is free: `next` for pipes and runs, `refs` for dag slots. Never read it
+    /// on a live row.
+    fn free_link(&self, t: Table, idx: u32) -> u32 {
+        debug_assert!(!self.occupied(t, idx), "free link read on a live slot");
+        let b = self.bytes(t, idx);
+        match t {
+            Table::Pipe => row::<PipelineRow>(b).next,
+            Table::Dag => row::<DagSlot>(b).refs,
+            Table::Run => row::<RunRow>(b).next,
+            _ => unreachable!("only pipe/dag/run slots are allocated one by one"),
+        }
+    }
+
+    fn set_free_link(&mut self, t: Table, idx: u32, link: u32) {
+        let b = self.bytes_mut(t, idx);
+        match t {
+            Table::Pipe => row_mut::<PipelineRow>(b).next = link,
+            Table::Dag => row_mut::<DagSlot>(b).refs = link,
+            Table::Run => row_mut::<RunRow>(b).next = link,
+            _ => unreachable!("only pipe/dag/run slots are allocated one by one"),
+        }
+    }
+
     fn task_base(&self, run_idx: u32) -> Option<u32> {
         let base = row::<RunRow>(self.bytes(Table::Run, run_idx)).task_base;
         (base != NONE_U32).then_some(base)
@@ -369,7 +444,7 @@ impl Tables {
             return false; // padding row
         }
         let run = task.run;
-        if !self.allocs[Table::Run as usize].is_live(run) {
+        if !self.slot_live(Table::Run, run) {
             return false;
         }
         match self.task_base(run) {
