@@ -340,7 +340,7 @@ impl Tables {
         r.task_base = start;
         r.task_class = class as u8;
         for i in 0..rows {
-            let r = row_mut::<TaskRow>(self.bytes_mut(Table::Task, block.start + i));
+            let r = row_mut::<TaskRow>(self.bytes_mut(Table::Task, start + i));
             r.run = run.idx;
             r.node = if (i as usize) < nodes {
                 i as u16
