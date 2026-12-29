@@ -51,7 +51,7 @@ pub const CHUNK_SIZE: usize = TABLE_ALIGN;
 
 // Tables end on `TABLE_ALIGN` boundaries; this makes the region a whole number of
 // chunks, so no tail chunk is ever left without an epoch.
-const _: () = assert!(TABLE_ALIGN % CHUNK_SIZE == 0);
+const _: () = assert!(TABLE_ALIGN.is_multiple_of(CHUNK_SIZE));
 
 /// Bytes reserved for chunk 0 in front of tables that take `tables_len` bytes: the
 /// smallest multiple of `TABLE_ALIGN` that holds `chunk0_len` for the whole region,
@@ -138,7 +138,10 @@ impl Tables {
             *o += span;
         }
         let total = span + end;
-        debug_assert_eq!(total % CHUNK_SIZE, 0, "region must be whole chunks");
+        debug_assert!(
+            total.is_multiple_of(CHUNK_SIZE),
+            "region must be whole chunks"
+        );
         let n_chunks = total / CHUNK_SIZE;
         let map = MmapMut::map_anon(total)?;
         let allocs = TABLES.map(|t| {
