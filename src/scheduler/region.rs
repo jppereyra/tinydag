@@ -34,7 +34,7 @@ pub const ROW_SIZE: usize = 64;
 
 /// Bump this whenever a row layout changes on purpose, together with
 /// `PINNED_LAYOUT_HASH` in the tests.
-pub const LAYOUT_VERSION: u32 = 4;
+pub const LAYOUT_VERSION: u32 = 5;
 
 macro_rules! u8_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
@@ -138,7 +138,9 @@ pub struct RunRow {
     pub trigger: Trigger,
     /// 1 while the slot is allocated, 0 while it is on the free list.
     pub occupied: u8,
-    pub _pad: [u8; 3],
+    /// Size class of the run's task block (meaningful while `task_base != NONE`).
+    pub task_class: u8,
+    pub _pad: [u8; 2],
 }
 
 /// Parallel to `RunRow`, same index.
@@ -304,6 +306,19 @@ pub struct ColdLine {
     pub _pad: [u8; 56],
 }
 
+/// Task-block size classes (1, 2, 4, ..., 4096 rows).
+pub const BLOCK_CLASSES: usize = 13;
+
+/// Heads of the per-class free lists of task blocks (`NONE_U32` = empty). A free block
+/// links to the next one through its first row; the block counters live in
+/// `AllocState[Task]`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub struct BlockLine {
+    pub class_head: [u32; BLOCK_CLASSES],
+    pub _pad: [u8; 12],
+}
+
 /// Allocator state of one table, so a snapshot can restore free lists.
 #[repr(C)]
 #[derive(
@@ -329,6 +344,7 @@ pub struct Chunk0 {
     pub persist_line: PersistLine,
     pub cold_line: ColdLine,
     pub alloc: [AllocState; TABLE_SLOTS],
+    pub blocks: BlockLine,
 }
 
 /// Byte offset of `epoch[0]` in chunk 0.
@@ -352,7 +368,9 @@ const _: () = {
     assert!(offset_of!(Chunk0, persist_line) == 256);
     assert!(offset_of!(Chunk0, cold_line) == 320);
     assert!(offset_of!(Chunk0, alloc) == 384);
-    assert!(size_of::<Chunk0>() == 512);
+    assert!(size_of::<BlockLine>() == 64 && std::mem::align_of::<BlockLine>() == 64);
+    assert!(offset_of!(Chunk0, blocks) == 512);
+    assert!(size_of::<Chunk0>() == 576);
 };
 
 /// `(row.field, offset, size)` for every field of every row.
@@ -369,10 +387,11 @@ const PIPELINE_FIELDS: [(&str, usize, usize); 16] = fields!(PipelineRow:
 const DAG_FIELDS: [(&str, usize, usize); 8] = fields!(DagSlot:
     hash: [u8; 32], refs: u32, generation: u32, pipeline: u32, n_nodes: u32, class: u8, occupied: u8,
     _pad: [u8; 14]);
-const RUN_FIELDS: [(&str, usize, usize); 15] = fields!(RunRow:
+const RUN_FIELDS: [(&str, usize, usize); 16] = fields!(RunRow:
     queued_ms: u64, started_ms: u64, run_id: [u8; 16], pipeline: u32, dag: u32,
     task_base: u32, generation: u32, next: u32, remaining: u16, live: u16, failed_node: u16,
-    state: RunState, trigger: Trigger, occupied: u8, _pad: [u8; 3]);
+    state: RunState, trigger: Trigger, occupied: u8, task_class: u8,
+    _pad: [u8; 2]);
 const CTX_FIELDS: [(&str, usize, usize); 5] = fields!(RunCtxRow:
     scheduled_ms: u64, upstream_run_id: [u8; 16], upstream_pipeline: u32, params_blob: u32,
     _pad: [u8; 32]);
@@ -394,6 +413,8 @@ const COLD_FIELDS: [(&str, usize, usize); 2] = fields!(ColdLine:
     cold_durable_seq: u64, _pad: [u8; 56]);
 const ALLOC_STATE_FIELDS: [(&str, usize, usize); 4] = fields!(AllocState:
     free_head: u32, hwm: u32, live: u32, retired: u32);
+const BLOCK_LINE_FIELDS: [(&str, usize, usize); 2] = fields!(BlockLine:
+    class_head: [u32; BLOCK_CLASSES], _pad: [u8; 12]);
 
 /// `epoch[]` then `prev_epoch[]`, one `u64` per chunk each. Sizes are per element (the
 /// arrays scale with `n_chunks`), and both start from `EPOCHS_OFFSET`, so the
@@ -447,6 +468,7 @@ pub const LAYOUT_HASH: u64 = {
     h = fnv_fields(h, &PERSIST_FIELDS);
     h = fnv_fields(h, &COLD_FIELDS);
     h = fnv_fields(h, &ALLOC_STATE_FIELDS);
+    h = fnv_fields(h, &BLOCK_LINE_FIELDS);
     fnv_fields(h, &EPOCH_FIELDS)
 };
 
@@ -457,7 +479,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0x250b_70e2_b0b1_40c8;
+    const PINNED_LAYOUT_HASH: u64 = 0xf4f8_ba67_34fc_80e2;
 
     #[test]
     fn layout_hash_is_pinned() {
