@@ -219,7 +219,8 @@ impl Tables {
     }
 
     /// `epoch[c]` for every chunk: the `seq` of the last tick that wrote chunk `c`
-    /// (0 if never written).
+    /// (0 if never written). Chunk 0 is not stamped: it is always dirty, so a
+    /// snapshot always copies it.
     pub fn epochs(&self) -> &[u64] {
         let n = self.hdr().header.n_chunks as usize;
         <[u64]>::ref_from_bytes(&self.map[EPOCHS_OFFSET..EPOCHS_OFFSET + 8 * n])
@@ -401,6 +402,11 @@ impl Tables {
         let epochs = <[u64]>::mut_from_bytes(&mut self.map[EPOCHS_OFFSET..EPOCHS_OFFSET + 8 * n])
             .expect("epoch array is 8-byte aligned and in chunk 0");
         let c = off / CHUNK_SIZE;
+        debug_assert_eq!(
+            c,
+            (off + ROW_SIZE - 1) / CHUNK_SIZE,
+            "row at {off} spans two chunks"
+        );
         if epochs[c] != seq {
             epochs[c] = seq;
         }
