@@ -42,3 +42,7 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - name: Doc tests
+        # --all-targets skips doctests; compile_fail visibility pins live there.
+        run: cargo test --doc
