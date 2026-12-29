@@ -34,7 +34,7 @@ pub const ROW_SIZE: usize = 64;
 
 /// Bump this whenever a row layout changes on purpose, together with
 /// `PINNED_LAYOUT_HASH` in the tests.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 macro_rules! u8_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident = $val:expr),* $(,)? }) => {
@@ -86,7 +86,7 @@ pub struct PipelineRow {
     pub next_due_ms: u64,
     pub last_fire_ms: u64,
     pub dag: u32,
-    pub generation: u32,
+    generation: u32,
     pub q_head: u32,
     pub q_tail: u32,
     pub next: u32,
@@ -106,7 +106,7 @@ pub struct PipelineRow {
 pub struct DagSlot {
     pub hash: [u8; 32],
     pub refs: u32,
-    pub generation: u32,
+    generation: u32,
     pub pipeline: u32,
     pub n_nodes: u32,
     pub class: u8,
@@ -123,7 +123,7 @@ pub struct RunRow {
     pub pipeline: u32,
     pub dag: u32,
     pub task_base: u32,
-    pub generation: u32,
+    generation: u32,
     pub next: u32,
     /// Node counts fit in `u16`: DAGs are capped at 4096 nodes.
     pub remaining: u16,
@@ -157,7 +157,7 @@ pub struct TaskRow {
     pub ready_seq: u64,
     pub grace_ms: u32,
     pub run: u32,
-    pub generation: u32,
+    generation: u32,
     pub session_nonce: u32,
     /// Dispatch-to-start gap; `u32` ms caps it at ~49 days, beyond any timeout.
     pub started_delta_ms: u32,
@@ -188,7 +188,22 @@ const _: () = {
     assert!(offset_of!(TaskRow, state) == 60);
 };
 
-/// `(row.field, offset, size)` for every field of every row.
+macro_rules! generation_accessors {
+    ($($t:ty),*) => {$(
+        impl $t {
+            /// Occupancy generation. Only the tables bump it, so it is read-only outside.
+            pub fn generation(&self) -> u32 {
+                self.generation
+            }
+
+            pub(crate) fn set_generation(&mut self, g: u32) {
+                self.generation = g;
+            }
+        }
+    )*};
+}
+generation_accessors!(PipelineRow, DagSlot, RunRow, TaskRow);
+
 /// Identifies a tinydag region (`StaticHeader::magic`).
 pub const MAGIC: [u8; 8] = *b"TINYDAG\0";
 
@@ -279,7 +294,8 @@ pub struct AllocState {
     pub _pad: u32,
 }
 
-/// The fixed part of chunk 0. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64`
+/// The fixed part of chunk 0. Its own member offsets are pinned by the const asserts
+/// below, not by `LAYOUT_HASH`; the hash covers each member struct's fields. `epoch[n_chunks]` and `prev_epoch[n_chunks]` (`u64`
 /// each) follow at `EPOCHS_OFFSET`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
@@ -316,6 +332,7 @@ const _: () = {
     assert!(size_of::<Chunk0>() == 512);
 };
 
+/// `(row.field, offset, size)` for every field of every row.
 macro_rules! fields {
     ($row:ident: $($f:ident: $t:ty),* $(,)?) => {
         [$((concat!(stringify!($row), ".", stringify!($f)), offset_of!($row, $f), size_of::<$t>())),*]
@@ -353,6 +370,13 @@ const COLD_FIELDS: [(&str, usize, usize); 2] = fields!(ColdLine:
     cold_durable_seq: u64, _pad: [u8; 56]);
 const ALLOC_STATE_FIELDS: [(&str, usize, usize); 4] = fields!(AllocState:
     free_head: u32, hwm: u32, live: u32, _pad: u32);
+
+/// `epoch[]` then `prev_epoch[]`, one `u64` per chunk each. Sizes are per element (the
+/// arrays scale with `n_chunks`); the order and element size are what the hash pins.
+const EPOCH_FIELDS: [(&str, usize, usize); 2] = [
+    ("Chunk0.epoch", EPOCHS_OFFSET, size_of::<u64>()),
+    ("Chunk0.prev_epoch", EPOCHS_OFFSET, size_of::<u64>()),
+];
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -393,7 +417,8 @@ pub const LAYOUT_HASH: u64 = {
     h = fnv_fields(h, &LOOP_FIELDS);
     h = fnv_fields(h, &PERSIST_FIELDS);
     h = fnv_fields(h, &COLD_FIELDS);
-    fnv_fields(h, &ALLOC_STATE_FIELDS)
+    h = fnv_fields(h, &ALLOC_STATE_FIELDS);
+    fnv_fields(h, &EPOCH_FIELDS)
 };
 
 #[cfg(test)]
@@ -403,7 +428,7 @@ mod tests {
     /// If this fails you changed a row layout. That is allowed only on
     /// purpose: bump `LAYOUT_VERSION`, update this value, and say why in the
     /// PR. Snapshots written with the old layout will be refused on restore.
-    const PINNED_LAYOUT_HASH: u64 = 0xc772_792a_4da4_46f2;
+    const PINNED_LAYOUT_HASH: u64 = 0x98fd_c96d_2e6f_08da;
 
     #[test]
     fn layout_hash_is_pinned() {
