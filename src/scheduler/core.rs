@@ -40,12 +40,6 @@ pub enum Input {
         dag_id: String,
         run_id: [u8; 16],
     },
-    /// Ends a running run now: release its slot and admit the next queued run. Runs
-    /// also finish by themselves when their last task succeeds. (Cancelling dispatched
-    /// tasks arrives with slice 4.)
-    Finish {
-        run: Handle,
-    },
     /// How many tasks may be dispatched at once (default: unlimited).
     SetBudget {
         slots: u32,
@@ -228,7 +222,6 @@ impl Core {
             Input::Register(dag) => self.register(dag, effects),
             Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits, now, effects),
             Input::Trigger { dag_id, run_id } => self.trigger(&dag_id, run_id, now, effects),
-            Input::Finish { run } => self.finish(run, now, effects),
             Input::SetBudget { slots } => {
                 self.budget = slots;
                 Ok(())
@@ -584,7 +577,13 @@ impl Core {
         self.outputs.remove_run(r.run_id);
         effects.push(Effect::RunFinished { run_id: r.run_id });
         self.tables.pipe_mut(p).expect("live").active -= 1;
-        self.admit_from_queue(p, now, effects);
+        // Freed task rows may unblock any pipeline's queue, not just this one: try
+        // them all in `by_name` order (deterministic). Slice 5's global admission list
+        // replaces this scan.
+        let pipes: Vec<Handle> = self.by_name.values().copied().collect();
+        for q in pipes {
+            self.admit_from_queue(q, now, effects);
+        }
         Ok(())
     }
 }
@@ -811,6 +810,16 @@ mod tests {
         fx
     }
 
+    /// Finishes a one-node run by succeeding its only task.
+    fn done(c: &mut Core, run: Handle, now: i64) -> Vec<Effect> {
+        let t = c
+            .tables()
+            .task_handle(run, 0)
+            .expect("running one-node run");
+        let attempt = c.tables().task(t).unwrap().attempt;
+        step(c, ok(t, attempt, 0), now)
+    }
+
     fn started(fx: &[Effect]) -> Vec<[u8; 16]> {
         fx.iter()
             .filter_map(|e| match e {
@@ -868,7 +877,7 @@ mod tests {
         for n in 2..=4 {
             step(&mut c, trig("a", n), 10 + i64::from(n));
         }
-        let fx = step(&mut c, Input::Finish { run: r1 }, 20);
+        let fx = done(&mut c, r1, 20);
         assert_eq!(
             fx[0],
             Effect::RunFinished { run_id: [1; 16] },
@@ -876,10 +885,7 @@ mod tests {
         );
         assert_eq!(started(&fx), [[2; 16]], "then admit the head");
         let r2 = run_of(&fx);
-        assert_eq!(
-            started(&step(&mut c, Input::Finish { run: r2 }, 21)),
-            [[3; 16]]
-        );
+        assert_eq!(started(&done(&mut c, r2, 21)), [[3; 16]]);
         let p = c.pipeline("a").unwrap();
         let pipe = *c.tables().pipe(p).unwrap();
         assert_eq!((pipe.active, pipe.queued), (1, 1));
@@ -887,18 +893,20 @@ mod tests {
     }
 
     #[test]
-    fn finish_rejects_stale_and_queued_runs() {
+    fn last_task_finishes_the_run_and_admits_the_queue() {
         let mut c = core_with(limits("a", 1, 1, Overlap::QUEUE));
         let r1 = run_of(&step(&mut c, trig("a", 1), 10));
-        let r2 = run_of(&step(&mut c, trig("a", 2), 11));
-        let fin = |c: &mut Core, run| c.handle(Input::Finish { run }, 12, &mut Vec::new());
+        step(&mut c, trig("a", 2), 11);
+        let t = c.tables().task_handle(r1, 0).unwrap();
+        let fx = done(&mut c, r1, 12);
+        assert_eq!(fx[0], Effect::RunFinished { run_id: [1; 16] });
+        assert_eq!(started(&fx), [[2; 16]]);
+        let again = c.handle(ok(t, 1, 0), 13, &mut Vec::new());
         assert_eq!(
-            fin(&mut c, r2),
-            Err(CoreError::StaleRun),
-            "queued runs don't finish"
+            again,
+            Err(CoreError::StaleTask),
+            "finished run's task is stale"
         );
-        fin(&mut c, r1).unwrap();
-        assert_eq!(fin(&mut c, r1), Err(CoreError::StaleRun), "finished twice");
     }
 
     #[test]
@@ -944,7 +952,7 @@ mod tests {
         let r = c.handle(trig("a", 1), 11, &mut Vec::new());
         assert_eq!(r, Err(CoreError::DuplicateRunId));
         assert!(region_minus_loop_line(&c) == before);
-        step(&mut c, Input::Finish { run: r1 }, 12);
+        done(&mut c, r1, 12);
         step(&mut c, trig("a", 1), 13); // reusable once the first run is gone
     }
 
@@ -959,7 +967,7 @@ mod tests {
         let r1 = run_of(&step(&mut c, trig("a", 1), 10));
         step(&mut c, trig("a", 2), 11);
         assert_eq!(c.tables().dag(d).unwrap().refs, 3, "pipeline + two runs");
-        step(&mut c, Input::Finish { run: r1 }, 12);
+        done(&mut c, r1, 12);
         assert_eq!(c.tables().dag(d).unwrap().refs, 2);
     }
 
@@ -1068,25 +1076,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn no_task_room_keeps_runs_queued() {
-        let mut c = Core::new(Caps {
+    fn one_row_core() -> Core {
+        Core::new(Caps {
             pipe: 2,
             dag: 2,
             run: 4,
-            task: 4,
+            task: 1,
         })
-        .unwrap();
-        step(&mut c, Input::Register(diamond("d")), 1);
-        step(&mut c, limits("d", 2, 2, Overlap::QUEUE), 2);
-        let r1 = run_of(&step(&mut c, trig("d", 1), 10));
-        let fx = step(&mut c, trig("d", 2), 11);
+        .unwrap()
+    }
+
+    #[test]
+    fn no_task_room_keeps_runs_queued() {
+        let mut c = one_row_core();
+        step(&mut c, Input::Register(dag("a")), 1);
+        step(&mut c, limits("a", 2, 2, Overlap::QUEUE), 2);
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        let fx = step(&mut c, trig("a", 2), 11);
         assert!(
             matches!(fx[..], [Effect::RunQueued { .. }]),
             "room, but no task rows"
         );
-        let fx = step(&mut c, Input::Finish { run: r1 }, 12);
-        assert_eq!(started(&fx), [[2; 16]], "admitted once rows free up");
+        assert_eq!(
+            started(&done(&mut c, r1, 12)),
+            [[2; 16]],
+            "admitted once rows free"
+        );
+    }
+
+    /// Livia's repro: rows freed by pipeline B must wake pipeline A's queue, even though
+    /// A has nothing active that would ever finish.
+    #[test]
+    fn freed_rows_wake_other_pipelines() {
+        let mut c = one_row_core();
+        step(&mut c, Input::Register(dag("a")), 1);
+        step(&mut c, Input::Register(dag("b")), 2);
+        let b1 = run_of(&step(&mut c, trig("b", 1), 10));
+        let fx = step(&mut c, trig("a", 2), 11);
+        assert!(
+            matches!(fx[..], [Effect::RunQueued { .. }]),
+            "A waits for rows"
+        );
+        let fx = done(&mut c, b1, 12);
+        assert_eq!(fx[0], Effect::RunFinished { run_id: [1; 16] });
+        assert_eq!(started(&fx), [[2; 16]], "B's rows start A's queued run");
+    }
+
+    /// The pump runs on error paths too; with a full budget and a non-empty ring, an
+    /// error still writes nothing and leaves the ring as it was.
+    #[test]
+    fn error_with_full_budget_and_ring_writes_nothing() {
+        let mut c = core_with(limits("a", 2, 0, Overlap::QUEUE));
+        step(&mut c, Input::SetBudget { slots: 1 }, 3);
+        step(&mut c, trig("a", 1), 10); // dispatched: budget full
+        step(&mut c, trig("a", 2), 11); // Ready, waiting in the ring
+        assert_eq!(c.ring.len(), 1);
+        let before = region_minus_loop_line(&c);
+        let mut fx = Vec::new();
+        let r = c.handle(trig("zz", 3), 12, &mut fx);
+        assert_eq!(r, Err(CoreError::UnknownDag("zz".into())));
+        assert!(fx.is_empty());
+        assert_eq!(c.ring.len(), 1);
+        assert!(region_minus_loop_line(&c) == before);
     }
 
     #[test]
