@@ -265,7 +265,7 @@ async fn run_inner(run_id: String, config: RunConfig) -> Result<RunOutcome, RunE
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn trigger_type_str(trigger: &Trigger) -> &'static str {
+pub(crate) fn trigger_type_str(trigger: &Trigger) -> &'static str {
     match trigger {
         Trigger::Manual => "manual",
         Trigger::Cron { .. } => "cron",
