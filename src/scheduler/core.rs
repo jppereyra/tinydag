@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::dag::DagDef;
 use crate::plan::Plan;
 
-use super::blocks::class_of;
+use super::blocks::{BlockError, class_of};
 use super::region::{Lifecycle, NONE_U32, Overlap, Trigger as RowTrigger};
 use super::tables::{Caps, Handle, Table, Tables};
 
@@ -46,6 +46,10 @@ pub enum CoreError {
     DuplicateDagId(String),
     #[error("version hash of '{0}' is not 64 hex digits")]
     InvalidVersionHash(String),
+    #[error("DAG '{0}' has no nodes")]
+    EmptyDag(String),
+    #[error("DAG '{dag_id}' has {nodes} nodes; the limit is 4096")]
+    TooManyNodes { dag_id: String, nodes: usize },
     #[error("scheduler is full: no free pipeline or DAG slot")]
     Capacity,
 }
@@ -62,7 +66,7 @@ pub struct Core {
     tables: Tables,
     plans: Vec<Option<Arc<Plan>>>,
     by_name: BTreeMap<String, Handle>,
-    last_now: u64,
+    last_now: i64,
     clock_steps_back: u64,
 }
 
@@ -81,7 +85,8 @@ impl Core {
         &self.tables
     }
 
-    /// How many times `handle` was given a `now_ms` earlier than the one before.
+    /// How many times `handle` was given a `now_ms` earlier than the one before (or
+    /// below zero).
     pub fn clock_steps_back(&self) -> u64 {
         self.clock_steps_back
     }
@@ -90,17 +95,17 @@ impl Core {
     pub fn handle(
         &mut self,
         input: Input,
-        now_ms: u64,
+        now_ms: i64,
         effects: &mut Vec<Effect>,
     ) -> Result<(), CoreError> {
-        let now = if now_ms < self.last_now {
+        // Same type as `Clock::now_ms`. `last_now` starts at 0, so a negative time is
+        // clamped and counted like any other step back.
+        if now_ms < self.last_now {
             self.clock_steps_back += 1;
-            self.last_now
-        } else {
-            now_ms
-        };
+        }
+        let now = now_ms.max(self.last_now);
         self.last_now = now;
-        self.tables.tick_begin(now);
+        self.tables.tick_begin(now as u64);
         let result = match input {
             Input::Register(dag) => self.register(dag, effects),
         };
@@ -116,10 +121,21 @@ impl Core {
         }
         let hash = hex32(dag.version_hash())
             .ok_or_else(|| CoreError::InvalidVersionHash(dag_id.clone()))?;
+        let n_nodes = dag.nodes().len();
+        // Class 0 is a real class (1 row), so a bad node count must fail, not default.
+        let class = match class_of(n_nodes) {
+            Ok(c) => c as u8,
+            Err(BlockError::Empty) => return Err(CoreError::EmptyDag(dag_id)),
+            Err(_) => {
+                return Err(CoreError::TooManyNodes {
+                    dag_id,
+                    nodes: n_nodes,
+                });
+            }
+        };
         if !self.tables.can_alloc(Table::Pipe) || !self.tables.can_alloc(Table::Dag) {
             return Err(CoreError::Capacity);
         }
-        let n_nodes = dag.nodes().len();
         let plan = Arc::new(Plan::new(dag));
         let p = self.tables.alloc(Table::Pipe).expect("checked can_alloc");
         let d = self.tables.alloc(Table::Dag).expect("checked can_alloc");
@@ -128,7 +144,7 @@ impl Core {
         slot.refs = 1;
         slot.pipeline = p.idx;
         slot.n_nodes = n_nodes as u32;
-        slot.class = class_of(n_nodes).map_or(0, |c| c as u8);
+        slot.class = class;
         let pipe = self.tables.pipe_mut(p).expect("just allocated");
         pipe.dag = d.idx;
         pipe.q_head = NONE_U32;
@@ -182,7 +198,21 @@ mod tests {
     }
 
     fn dag(id: &str) -> Arc<DagDef> {
+        dag_n(id, 1)
+    }
+
+    fn dag_n(id: &str, nodes: usize) -> Arc<DagDef> {
         let mut d = DagDef::new(id);
+        d.nodes = (0..nodes)
+            .map(|i| crate::dag::Node {
+                id: format!("n{i}"),
+                task_ref: crate::operators::TaskRef::stub(),
+                retry: Default::default(),
+                timeout_secs: None,
+                inputs: vec![],
+                outputs: vec![],
+            })
+            .collect();
         d.version_hash = d.compute_version_hash();
         Arc::new(d)
     }
@@ -250,6 +280,32 @@ mod tests {
     }
 
     #[test]
+    fn bad_node_counts_fail_and_write_nothing() {
+        let mut c = Core::new(caps(4)).unwrap();
+        let before = region_minus_loop_line(&c);
+        let r = c.handle(Input::Register(dag_n("empty", 0)), 10, &mut Vec::new());
+        assert_eq!(r, Err(CoreError::EmptyDag("empty".into())));
+        let r = c.handle(Input::Register(dag_n("big", 4097)), 20, &mut Vec::new());
+        let e = CoreError::TooManyNodes {
+            dag_id: "big".into(),
+            nodes: 4097,
+        };
+        assert_eq!(r, Err(e));
+        assert!(region_minus_loop_line(&c) == before, "bad node count wrote");
+        c.handle(Input::Register(dag_n("max", 4096)), 30, &mut Vec::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn negative_time_is_clamped_and_counted() {
+        let mut c = Core::new(caps(4)).unwrap();
+        c.handle(Input::Register(dag("a")), -5, &mut Vec::new())
+            .unwrap();
+        assert_eq!(c.tables().hdr().loop_line.now_ms, 0);
+        assert_eq!(c.clock_steps_back(), 1);
+    }
+
+    #[test]
     fn clock_stepping_back_is_clamped_and_counted() {
         let mut c = Core::new(caps(4)).unwrap();
         c.handle(Input::Register(dag("a")), 100, &mut Vec::new())
@@ -264,7 +320,7 @@ mod tests {
     /// every slice.
     #[test]
     fn same_inputs_same_everything() {
-        let log: Vec<(Input, u64)> = vec![
+        let log: Vec<(Input, i64)> = vec![
             (Input::Register(dag("a")), 10),
             (Input::Register(dag("b")), 20),
             (Input::Register(dag("a")), 15),
