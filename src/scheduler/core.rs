@@ -597,6 +597,8 @@ impl Core {
 
     /// The task row if `(t, attempt)` is in flight; `None` for a duplicate terminal of
     /// that attempt (re-acked, writes nothing); `StaleTask` for anything else.
+    /// A *different* second terminal for the same attempt (a failure after a success,
+    /// say) is a duplicate too: the first terminal wins at task level.
     fn in_flight(&self, t: Handle, attempt: u64) -> Result<Option<TaskRow>, CoreError> {
         let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
         if row.attempt != attempt {
@@ -722,8 +724,7 @@ impl Core {
         match r.state {
             RunState::QUEUED => {
                 self.unqueue(run, &r);
-                let d = self.tables.handle_at(Table::Dag, r.dag).expect("live");
-                self.tables.dag_mut(d).expect("live").refs -= 1;
+                self.release_dag(r.dag);
                 self.tables.free(Table::Run, run).expect("current");
                 self.runs.remove(&run_id);
                 effects.push(Effect::RunFinished {
@@ -738,6 +739,13 @@ impl Core {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Drops a run's reference to its DAG slot. The one place runs release a DAG, so
+    /// retiring (freeing a slot at refs 0, later phases) hooks in here.
+    fn release_dag(&mut self, dag_idx: u32) {
+        let d = self.tables.handle_at(Table::Dag, dag_idx).expect("live");
+        self.tables.dag_mut(d).expect("live").refs -= 1;
     }
 
     /// Unlinks a queued run from its pipeline's FIFO (O(queue length)).
@@ -792,8 +800,7 @@ impl Core {
             .tables
             .handle_at(Table::Pipe, r.pipeline)
             .expect("a run's pipeline is live");
-        let d = self.tables.handle_at(Table::Dag, r.dag).expect("live");
-        self.tables.dag_mut(d).expect("live").refs -= 1;
+        self.release_dag(r.dag);
         self.tables.free(Table::Run, run).expect("current");
         self.runs.remove(&r.run_id);
         self.outputs.remove_run(r.run_id);
