@@ -215,11 +215,8 @@ pub fn run() -> ! {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::Ordering;
 
-    use super::{
-        CHILD_PGID, FailedErrorType, OperatorFailure, isolate_task, read_outputs_file, run_operator,
-    };
+    use super::{FailedErrorType, OperatorFailure, isolate_task, read_outputs_file, run_operator};
 
     run_operator("bash", |payload, work_dir| {
         let cmd_val = payload["task_ref"]["cmd"].as_str();
@@ -260,7 +257,6 @@ pub fn run() -> ! {
 
         isolate_task(&mut bash);
         let mut child = bash.spawn().map_err(io_err)?;
-        CHILD_PGID.store(child.id() as i32, Ordering::SeqCst);
         let status = child.wait().map_err(io_err)?;
 
         if !status.success() {

@@ -47,7 +47,11 @@ impl MockExecutor {
 
 #[async_trait]
 impl Executor for MockExecutor {
-    async fn dispatch(&self, payload: DispatchPayload) -> Result<TaskOutcome, ExecutorError> {
+    async fn execute(
+        &self,
+        payload: DispatchPayload,
+        _cancel: crate::executor::CancelToken,
+    ) -> Result<TaskOutcome, ExecutorError> {
         let node_id = payload.node_id.clone();
         let behavior = self
             .behaviors
