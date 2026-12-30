@@ -280,7 +280,7 @@ impl Core {
         let mut due = Vec::new();
         self.timers.drain_due(now, 4096, &mut due);
         for tm in due {
-            self.fire(tm, now, effects);
+            self.fire(tm, effects);
         }
         let result = match input {
             Input::Tick => Ok(()),
@@ -853,7 +853,7 @@ impl Core {
     /// Applies one fired timer if the row still agrees (the `Timers` contract):
     /// same generation and attempt, a state that matches the kind, and
     /// `deadline_ms == due_ms`. Anything else is a stale hint and is dropped.
-    fn fire(&mut self, tm: Timer, now: i64, effects: &mut Vec<Effect>) {
+    fn fire(&mut self, tm: Timer, effects: &mut Vec<Effect>) {
         let t = Handle {
             idx: tm.idx,
             generation: tm.generation,
