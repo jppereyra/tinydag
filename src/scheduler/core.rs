@@ -1846,8 +1846,13 @@ mod tests {
     #[test]
     fn zero_timeout_still_times_out() {
         let mut c = retry_core(1, 0, Some(0));
-        let d = dispatched(&step(&mut c, trig("r", 1), 0))[0];
-        assert_eq!(timed_out(&step(&mut c, Input::Tick, 1)), [d.2]);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        assert_eq!(
+            c.tables().task(d.1).unwrap().deadline_ms,
+            11,
+            "armed 1 ms out, never 0 (which means none)"
+        );
+        assert_eq!(timed_out(&step(&mut c, Input::Tick, 11)), [d.2]);
     }
 
     /// Livia 034: a Deadline entry must not fire during RetryWait, even when its
