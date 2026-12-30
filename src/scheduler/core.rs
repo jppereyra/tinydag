@@ -20,13 +20,47 @@ use crate::dag::DagDef;
 use crate::plan::Plan;
 
 use super::blocks::{BlockError, class_of};
-use super::region::{Lifecycle, NONE_U32, Overlap, Trigger as RowTrigger};
+use super::region::{Lifecycle, NONE_U32, Overlap, RunState, Trigger as RowTrigger};
 use super::tables::{Caps, Handle, Table, Tables};
 
 /// One thing that happened to the scheduler.
 #[derive(Debug, Clone)]
 pub enum Input {
     Register(Arc<DagDef>),
+    /// Sets a registered pipeline's admission limits.
+    SetLimits {
+        dag_id: String,
+        limits: Limits,
+    },
+    /// A manual run request. `run_id` comes from the caller, so the core stays
+    /// deterministic.
+    Trigger {
+        dag_id: String,
+        run_id: [u8; 16],
+    },
+    /// The run is over: release its slot and admit the next queued run. (Slice 3 calls
+    /// this itself when the last task finishes.)
+    Finish {
+        run: Handle,
+    },
+}
+
+/// Per-pipeline admission limits (design/09 D1). Default: one active, one queued, queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_active: u32,
+    pub max_queued: u32,
+    pub overlap: Overlap,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_active: 1,
+            max_queued: 1,
+            overlap: Overlap::QUEUE,
+        }
+    }
 }
 
 /// What the outside world must do (or learn) after the tick closes. Plain data, so tests
@@ -37,6 +71,17 @@ pub enum Effect {
         dag_id: String,
         pipeline: Handle,
         dag: Handle,
+    },
+    RunQueued {
+        run_id: [u8; 16],
+        run: Handle,
+    },
+    RunStarted {
+        run_id: [u8; 16],
+        run: Handle,
+    },
+    RunFinished {
+        run_id: [u8; 16],
     },
 }
 
@@ -52,6 +97,14 @@ pub enum CoreError {
     TooManyNodes { dag_id: String, nodes: usize },
     #[error("scheduler is full: no free pipeline or DAG slot")]
     Capacity,
+    #[error("no DAG '{0}' is registered")]
+    UnknownDag(String),
+    #[error("DAG '{0}' is at its limits (overlap)")]
+    Overlap(String),
+    #[error("scheduler is full: no free run slot")]
+    RunCapacity,
+    #[error("run handle is stale")]
+    StaleRun,
 }
 
 /// The scheduler's state. Everything mutable is in the region (`tables`), except this
@@ -108,6 +161,9 @@ impl Core {
         self.tables.tick_begin(now as u64);
         let result = match input {
             Input::Register(dag) => self.register(dag, effects),
+            Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits),
+            Input::Trigger { dag_id, run_id } => self.trigger(&dag_id, run_id, now, effects),
+            Input::Finish { run } => self.finish(run, now, effects),
         };
         self.tables.tick_end();
         result
@@ -151,9 +207,10 @@ impl Core {
         pipe.q_head = NONE_U32;
         pipe.q_tail = NONE_U32;
         pipe.next = NONE_U32;
-        pipe.max_active = 1;
-        pipe.max_queued = 1;
-        pipe.overlap = Overlap::QUEUE;
+        let l = Limits::default();
+        pipe.max_active = l.max_active;
+        pipe.max_queued = l.max_queued;
+        pipe.overlap = l.overlap;
         pipe.trigger = RowTrigger::MANUAL;
         pipe.lifecycle = Lifecycle::ACTIVE;
         let i = d.idx as usize;
@@ -167,6 +224,132 @@ impl Core {
             pipeline: p,
             dag: d,
         });
+        Ok(())
+    }
+}
+
+impl Core {
+    fn pipeline(&self, dag_id: &str) -> Result<Handle, CoreError> {
+        self.by_name
+            .get(dag_id)
+            .copied()
+            .ok_or_else(|| CoreError::UnknownDag(dag_id.to_string()))
+    }
+
+    fn set_limits(&mut self, dag_id: &str, l: Limits) -> Result<(), CoreError> {
+        let p = self.pipeline(dag_id)?;
+        let pipe = self.tables.pipe_mut(p).expect("by_name holds live handles");
+        pipe.max_active = l.max_active;
+        pipe.max_queued = l.max_queued;
+        pipe.overlap = l.overlap;
+        Ok(())
+    }
+
+    /// Admission (design/09 §The loop): start if under `max_active` (or overlap Allow),
+    /// else queue if under `max_queued` (and overlap is not Skip), else `Overlap`.
+    /// All checks run before the first write.
+    fn trigger(
+        &mut self,
+        dag_id: &str,
+        run_id: [u8; 16],
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let p = self.pipeline(dag_id)?;
+        let pipe = *self.tables.pipe(p).expect("by_name holds live handles");
+        let start = pipe.active < pipe.max_active || pipe.overlap == Overlap::ALLOW;
+        let queue = !start && pipe.overlap == Overlap::QUEUE && pipe.queued < pipe.max_queued;
+        if !start && !queue {
+            return Err(CoreError::Overlap(dag_id.to_string()));
+        }
+        if !self.tables.can_alloc(Table::Run) {
+            return Err(CoreError::RunCapacity);
+        }
+        let d = self
+            .tables
+            .handle_at(Table::Dag, pipe.dag)
+            .expect("a pipeline's dag slot is live");
+        let run = self.tables.alloc(Table::Run).expect("checked can_alloc");
+        let r = self.tables.run_mut(run).expect("just allocated");
+        r.run_id = run_id;
+        r.queued_ms = now as u64;
+        r.pipeline = p.idx;
+        r.dag = d.idx;
+        r.next = NONE_U32;
+        r.trigger = RowTrigger::MANUAL;
+        self.tables
+            .ctx_mut(run)
+            .expect("follows the run")
+            .scheduled_ms = now as u64;
+        self.tables.dag_mut(d).expect("live").refs += 1;
+        if start {
+            self.start_run(p, run, now, effects);
+        } else {
+            self.tables.run_mut(run).expect("live").state = RunState::QUEUED;
+            let pipe = self.tables.pipe_mut(p).expect("live");
+            pipe.queued += 1;
+            let tail = pipe.q_tail;
+            pipe.q_tail = run.idx;
+            if tail == NONE_U32 {
+                pipe.q_head = run.idx;
+            } else {
+                let t = self
+                    .tables
+                    .handle_at(Table::Run, tail)
+                    .expect("queued run is live");
+                self.tables.run_mut(t).expect("live").next = run.idx;
+            }
+            effects.push(Effect::RunQueued { run_id, run });
+        }
+        Ok(())
+    }
+
+    fn start_run(&mut self, p: Handle, run: Handle, now: i64, effects: &mut Vec<Effect>) {
+        let r = self.tables.run_mut(run).expect("live");
+        r.state = RunState::RUNNING;
+        r.started_ms = now as u64;
+        let run_id = r.run_id;
+        self.tables.pipe_mut(p).expect("live").active += 1;
+        effects.push(Effect::RunStarted { run_id, run });
+    }
+
+    /// Frees the run, releases its pipeline slot, then admits the queue head (O(1)).
+    fn finish(
+        &mut self,
+        run: Handle,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let r = *self.tables.run(run).ok_or(CoreError::StaleRun)?;
+        if r.state != RunState::RUNNING {
+            return Err(CoreError::StaleRun); // only running runs finish
+        }
+        let p = self
+            .tables
+            .handle_at(Table::Pipe, r.pipeline)
+            .expect("a run's pipeline is live");
+        let d = self.tables.handle_at(Table::Dag, r.dag).expect("live");
+        self.tables.dag_mut(d).expect("live").refs -= 1;
+        self.tables.free(Table::Run, run).expect("current");
+        effects.push(Effect::RunFinished { run_id: r.run_id });
+        let pipe = self.tables.pipe_mut(p).expect("live");
+        pipe.active -= 1;
+        let head = pipe.q_head;
+        if head != NONE_U32 && pipe.active < pipe.max_active {
+            let h = self
+                .tables
+                .handle_at(Table::Run, head)
+                .expect("queued run is live");
+            let next = self.tables.run(h).expect("live").next;
+            let pipe = self.tables.pipe_mut(p).expect("live");
+            pipe.q_head = next;
+            if next == NONE_U32 {
+                pipe.q_tail = NONE_U32;
+            }
+            pipe.queued -= 1;
+            self.tables.run_mut(h).expect("live").next = NONE_U32;
+            self.start_run(p, h, now, effects);
+        }
         Ok(())
     }
 }
@@ -326,6 +509,12 @@ mod tests {
             (Input::Register(dag("b")), 20),
             (Input::Register(dag("a")), 15),
             (Input::Register(dag("c")), 30),
+            (limits("a", 1, 2, Overlap::QUEUE), 31),
+            (trig("a", 1), 32),
+            (trig("a", 2), 33),
+            (trig("a", 3), 34),
+            (trig("a", 4), 35),
+            (trig("zz", 5), 36),
         ];
         let run = || {
             let mut c = Core::new(caps(2)).unwrap();
@@ -345,6 +534,167 @@ mod tests {
             Err(CoreError::Capacity),
             "the log reaches an error path"
         );
+        assert_eq!(
+            a.1[8],
+            Err(CoreError::Overlap("a".into())),
+            "and the overlap path"
+        );
+    }
+
+    fn trig(dag_id: &str, n: u8) -> Input {
+        Input::Trigger {
+            dag_id: dag_id.into(),
+            run_id: [n; 16],
+        }
+    }
+
+    fn limits(dag_id: &str, max_active: u32, max_queued: u32, overlap: Overlap) -> Input {
+        Input::SetLimits {
+            dag_id: dag_id.into(),
+            limits: Limits {
+                max_active,
+                max_queued,
+                overlap,
+            },
+        }
+    }
+
+    /// A core with DAG "a" registered and the given limits.
+    fn core_with(l: Input) -> Core {
+        let mut c = Core::new(caps(8)).unwrap();
+        c.handle(Input::Register(dag("a")), 1, &mut Vec::new())
+            .unwrap();
+        c.handle(l, 2, &mut Vec::new()).unwrap();
+        c
+    }
+
+    /// Feeds one input and returns its effects (panics on error).
+    fn step(c: &mut Core, i: Input, now: i64) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        c.handle(i, now, &mut fx).unwrap();
+        fx
+    }
+
+    fn started(fx: &[Effect]) -> Vec<[u8; 16]> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::RunStarted { run_id, .. } => Some(*run_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn run_of(fx: &[Effect]) -> Handle {
+        match fx.last() {
+            Some(Effect::RunStarted { run, .. } | Effect::RunQueued { run, .. }) => *run,
+            other => panic!("no run in {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_limits_start_one_queue_one_then_overlap() {
+        let mut c = core_with(limits("a", 1, 1, Overlap::QUEUE));
+        assert!(matches!(
+            step(&mut c, trig("a", 1), 10)[..],
+            [Effect::RunStarted { .. }]
+        ));
+        assert!(matches!(
+            step(&mut c, trig("a", 2), 11)[..],
+            [Effect::RunQueued { .. }]
+        ));
+        let before = region_minus_loop_line(&c);
+        let mut fx = Vec::new();
+        let r = c.handle(trig("a", 3), 12, &mut fx);
+        assert_eq!(r, Err(CoreError::Overlap("a".into())));
+        assert!(fx.is_empty());
+        assert!(region_minus_loop_line(&c) == before, "overlap wrote");
+    }
+
+    #[test]
+    fn skip_never_queues_and_allow_ignores_max_active() {
+        let mut c = core_with(limits("a", 1, 5, Overlap::SKIP));
+        step(&mut c, trig("a", 1), 10);
+        let r = c.handle(trig("a", 2), 11, &mut Vec::new());
+        assert_eq!(r, Err(CoreError::Overlap("a".into())));
+        let mut c = core_with(limits("a", 1, 0, Overlap::ALLOW));
+        for n in 1..=3 {
+            assert_eq!(started(&step(&mut c, trig("a", n), 10)), [[n; 16]]);
+        }
+    }
+
+    #[test]
+    fn finish_admits_the_queue_in_fifo_order() {
+        let mut c = core_with(limits("a", 1, 3, Overlap::QUEUE));
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        for n in 2..=4 {
+            step(&mut c, trig("a", n), 10 + i64::from(n));
+        }
+        let fx = step(&mut c, Input::Finish { run: r1 }, 20);
+        assert_eq!(
+            fx[0],
+            Effect::RunFinished { run_id: [1; 16] },
+            "release first"
+        );
+        assert_eq!(started(&fx), [[2; 16]], "then admit the head");
+        let r2 = run_of(&fx);
+        assert_eq!(
+            started(&step(&mut c, Input::Finish { run: r2 }, 21)),
+            [[3; 16]]
+        );
+        let p = c.pipeline("a").unwrap();
+        let pipe = *c.tables().pipe(p).unwrap();
+        assert_eq!((pipe.active, pipe.queued), (1, 1));
+        assert_eq!(pipe.q_head, pipe.q_tail, "one run left in the queue");
+    }
+
+    #[test]
+    fn finish_rejects_stale_and_queued_runs() {
+        let mut c = core_with(limits("a", 1, 1, Overlap::QUEUE));
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        let r2 = run_of(&step(&mut c, trig("a", 2), 11));
+        let fin = |c: &mut Core, run| c.handle(Input::Finish { run }, 12, &mut Vec::new());
+        assert_eq!(
+            fin(&mut c, r2),
+            Err(CoreError::StaleRun),
+            "queued runs don't finish"
+        );
+        fin(&mut c, r1).unwrap();
+        assert_eq!(fin(&mut c, r1), Err(CoreError::StaleRun), "finished twice");
+    }
+
+    #[test]
+    fn unknown_dag_and_run_capacity_write_nothing() {
+        let mut c = Core::new(Caps {
+            pipe: 2,
+            dag: 2,
+            run: 1,
+            task: 1,
+        })
+        .unwrap();
+        step(&mut c, Input::Register(dag("a")), 1);
+        step(&mut c, limits("a", 5, 0, Overlap::QUEUE), 2);
+        step(&mut c, trig("a", 1), 3);
+        let before = region_minus_loop_line(&c);
+        let r = c.handle(trig("b", 2), 4, &mut Vec::new());
+        assert_eq!(r, Err(CoreError::UnknownDag("b".into())));
+        let r = c.handle(trig("a", 3), 5, &mut Vec::new());
+        assert_eq!(r, Err(CoreError::RunCapacity));
+        assert!(region_minus_loop_line(&c) == before);
+    }
+
+    #[test]
+    fn runs_hold_a_dag_ref_until_they_finish() {
+        let mut c = core_with(limits("a", 2, 0, Overlap::QUEUE));
+        let p = c.pipeline("a").unwrap();
+        let d = c
+            .tables()
+            .handle_at(Table::Dag, c.tables().pipe(p).unwrap().dag)
+            .unwrap();
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        step(&mut c, trig("a", 2), 11);
+        assert_eq!(c.tables().dag(d).unwrap().refs, 3, "pipeline + two runs");
+        step(&mut c, Input::Finish { run: r1 }, 12);
+        assert_eq!(c.tables().dag(d).unwrap().refs, 2);
     }
 
     #[test]
