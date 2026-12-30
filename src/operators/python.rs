@@ -113,11 +113,8 @@ pub fn register_globals(builder: &mut GlobalsBuilder) {
 pub fn run() -> ! {
     use std::fs;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::Ordering;
 
-    use super::{
-        CHILD_PGID, FailedErrorType, OperatorFailure, isolate_task, read_outputs_file, run_operator,
-    };
+    use super::{FailedErrorType, OperatorFailure, isolate_task, read_outputs_file, run_operator};
 
     run_operator("python", |payload, work_dir| {
         let script = payload["task_ref"]["script"]
@@ -153,7 +150,6 @@ pub fn run() -> ! {
             message: format!("failed to spawn {python}: {e}"),
             exit_code: 1,
         })?;
-        CHILD_PGID.store(child.id() as i32, Ordering::SeqCst);
         let status = child.wait().map_err(io_err)?;
 
         if !status.success() {

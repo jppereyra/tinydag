@@ -46,8 +46,10 @@ extern "C" fn handle_sigterm(_: libc::c_int) {
     unsafe { libc::_exit(128 + libc::SIGTERM) };
 }
 
-/// Puts the task in its own session, so the SIGTERM handler can kill its whole
-/// process group, and on Linux has the kernel SIGKILL it if the operator dies,
+/// Keeps the task in the operator's process group, which the executor created for
+/// this attempt, so killing that group (executor cancel or timeout, or the SIGTERM
+/// handler) reaches the task too. Stdin is `/dev/null`: a background group reading
+/// a terminal would be stopped by SIGTTIN. On Linux it also has the kernel SIGKILL it if the operator dies,
 /// so an operator killed with SIGKILL can't leave the task running.
 ///
 /// PDEATHSIG fires when the *thread* that spawned the child exits, so spawn
@@ -55,13 +57,16 @@ extern "C" fn handle_sigterm(_: libc::c_int) {
 pub fn isolate_task(cmd: &mut std::process::Command) {
     use std::os::unix::process::CommandExt as _;
 
+    cmd.stdin(std::process::Stdio::null());
+    // SAFETY: getpgrp has no preconditions.
+    CHILD_PGID.store(unsafe { libc::getpgrp() }, Ordering::SeqCst);
+
     #[cfg(target_os = "linux")]
     let operator_pid = std::process::id() as libc::pid_t;
     // SAFETY: the closure runs between fork and exec and only makes
     // async-signal-safe syscalls.
     unsafe {
         cmd.pre_exec(move || {
-            libc::setsid();
             #[cfg(target_os = "linux")]
             {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);

@@ -118,6 +118,9 @@ pub enum ExecutorError {
     #[error("node '{node_id}': task timed out after {timeout_secs}s")]
     TaskTimedOut { node_id: NodeId, timeout_secs: u64 },
 
+    #[error("node '{node_id}': cancelled")]
+    Cancelled { node_id: NodeId },
+
     #[error("node '{node_id}': failed to spawn operator binary '{binary}': {source}")]
     SpawnFailed {
         node_id: NodeId,
@@ -155,7 +158,79 @@ pub enum ExecutorError {
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait Executor: Send + Sync + 'static {
-    async fn dispatch(&self, payload: DispatchPayload) -> Result<TaskOutcome, ExecutorError>;
+    /// Runs one attempt until it finishes or `cancel` fires.
+    ///
+    /// **Cancellation contract.** Once `cancel` fires, the executor stops the attempt
+    /// and returns [`ExecutorError::Cancelled`] only after every process it started
+    /// for the attempt (its whole process group) has exited. The scheduler frees the
+    /// attempt's dispatch slot on that return, so returning early would let two
+    /// copies of a task run at once. Known limit until cgroups: a task that leaves
+    /// the group (e.g. calls `setsid`) is not tracked.
+    ///
+    /// The token is a required argument so no implementation can forget that
+    /// cancellation exists.
+    async fn execute(
+        &self,
+        payload: DispatchPayload,
+        cancel: CancelToken,
+    ) -> Result<TaskOutcome, ExecutorError>;
+
+    /// [`Executor::execute`] for callers that never cancel.
+    async fn dispatch(&self, payload: DispatchPayload) -> Result<TaskOutcome, ExecutorError> {
+        self.execute(payload, CancelToken::never()).await
+    }
+}
+
+/// Asks one attempt to stop. Fires once; cheap to clone.
+#[derive(Clone, Debug)]
+pub struct CancelToken(tokio::sync::watch::Receiver<bool>);
+
+/// The sending side of a [`CancelToken`].
+#[derive(Debug)]
+pub struct CancelHandle(tokio::sync::watch::Sender<bool>);
+
+impl CancelHandle {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl CancelToken {
+    /// A connected handle and token.
+    pub fn pair() -> (CancelHandle, CancelToken) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (CancelHandle(tx), CancelToken(rx))
+    }
+
+    /// A token that never fires (its handle is already gone).
+    pub fn never() -> Self {
+        Self::pair().1
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the token fires; never, if its handle is dropped unfired.
+    pub async fn cancelled(&mut self) {
+        loop {
+            if *self.0.borrow_and_update() {
+                return;
+            }
+            if self.0.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// Fires its handle when dropped: a dropped `execute` future cancels its attempt.
+struct CancelOnDrop(CancelHandle);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +333,7 @@ impl LocalExecutor {
 #[async_trait]
 impl Executor for LocalExecutor {
     #[tracing::instrument(
-        skip(self, payload),
+        skip(self, payload, cancel),
         fields(
             run.id        = %payload.ctx.run_id,
             dag.id        = %payload.ctx.dag_id,
@@ -266,7 +341,11 @@ impl Executor for LocalExecutor {
             operator.type = %payload.task_ref.type_name(),
         )
     )]
-    async fn dispatch(&self, payload: DispatchPayload) -> Result<TaskOutcome, ExecutorError> {
+    async fn execute(
+        &self,
+        payload: DispatchPayload,
+        cancel: CancelToken,
+    ) -> Result<TaskOutcome, ExecutorError> {
         let operator = payload.task_ref.type_name();
 
         let op_upper = operator.to_ascii_uppercase();
@@ -282,11 +361,16 @@ impl Executor for LocalExecutor {
             })?;
 
         let queued = Instant::now();
-        let _permit = self
-            .dispatch_semaphore
-            .acquire()
-            .await
-            .expect("semaphore closed");
+        let mut waiting = cancel.clone();
+        let _permit = tokio::select! {
+            biased;
+            () = waiting.cancelled() => {
+                return Err(ExecutorError::Cancelled {
+                    node_id: payload.node_id.clone(),
+                });
+            }
+            permit = self.dispatch_semaphore.acquire() => permit.expect("semaphore closed"),
+        };
         global::meter("tinydag")
             .f64_histogram("tinydag.task.queue_wait")
             .with_unit("s")
@@ -298,7 +382,28 @@ impl Executor for LocalExecutor {
             );
 
         let start = Instant::now();
-        let result = self.spawn_operator(&binary, &payload).await;
+        // The operator lives in a supervisor task the executor owns: if this future
+        // is dropped or its caller panics, the supervisor still kills and reaps the
+        // whole group (dropping this future fires `on_drop`).
+        let (drop_handle, dropped) = CancelToken::pair();
+        let _on_drop = CancelOnDrop(drop_handle);
+        let supervisor = tokio::spawn(supervise(
+            self.control_server.clone(),
+            self.heartbeat_timeout_secs,
+            binary,
+            payload.clone(),
+            cancel,
+            dropped,
+        ));
+        let result = match supervisor.await {
+            Ok(r) => r,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(ExecutorError::SpawnFailed {
+                node_id: payload.node_id.clone(),
+                binary: String::new(),
+                source: std::io::Error::other(e.to_string()),
+            }),
+        };
 
         global::meter("tinydag")
             .f64_histogram("tinydag.task.duration")
@@ -323,23 +428,63 @@ impl Executor for LocalExecutor {
 /// lets it kill its task's process group before exiting.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
-/// Stops an operator: SIGTERM first, SIGKILL if it hasn't exited within
-/// [`TERMINATE_GRACE`]. SIGKILL alone would skip the operator's handler and
-/// leave the task's processes running.
-async fn terminate(child: &mut tokio::process::Child) {
+/// How long a killed group may take to disappear before it counts as an overrun.
+const GROUP_EXIT_LIMIT: Duration = Duration::from_secs(5);
+
+static CANCEL_OVERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many killed process groups outlived [`GROUP_EXIT_LIMIT`]. Each one held its
+/// attempt (and its dispatch slot) until the group was really gone.
+pub fn cancel_overruns() -> u64 {
+    CANCEL_OVERRUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stops an attempt's whole process group and returns only once it is gone:
+/// SIGTERM (the operator's handler stops its task), SIGKILL after
+/// [`TERMINATE_GRACE`], reap the leader, then wait until no process is left in the
+/// group. Past [`GROUP_EXIT_LIMIT`] it counts an overrun and keeps waiting: an early
+/// return would free the slot while part of the task still runs.
+async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // SAFETY: plain syscall on a child we spawned and have not reaped.
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    {
+        // SAFETY: plain syscall on the group we created for this attempt; its
+        // leader is not reaped yet, so the id is still ours.
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
         if tokio::time::timeout(TERMINATE_GRACE, child.wait())
             .await
-            .is_ok()
+            .is_err()
         {
-            return;
+            // SAFETY: as above, the leader is still unreaped.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        let _ = child.wait().await;
+        let limit = Instant::now() + GROUP_EXIT_LIMIT;
+        let mut overrun = false;
+        loop {
+            // Probe before every signal. After the first ESRCH the id may be reused
+            // by an unrelated group, so it is never touched again.
+            // SAFETY: signal 0 only checks that the group exists.
+            if unsafe { libc::killpg(pgid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            if !overrun && Instant::now() >= limit {
+                overrun = true;
+                CANCEL_OVERRUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(pgid, "process group outlived its kill; holding the attempt");
+            }
+            // SAFETY: the probe just saw the group alive.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
-    let _ = child.start_kill();
-    let _ = child.wait().await;
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
 }
 
 /// An operator process that is sent SIGTERM if its dispatch is dropped while
@@ -368,8 +513,8 @@ impl Drop for TerminateOnDrop {
         if let Ok(None) = self.0.try_wait()
             && let Some(pid) = self.0.id()
         {
-            // SAFETY: plain syscall on a child we spawned and have not reaped.
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            // SAFETY: the unreaped child leads its own group, so the id is ours.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGTERM) };
         }
     }
 }
@@ -392,28 +537,35 @@ fn queued_terminal_event(
     None
 }
 
-impl LocalExecutor {
-    async fn spawn_operator(
-        &self,
-        binary: &str,
-        payload: &DispatchPayload,
-    ) -> Result<TaskOutcome, ExecutorError> {
+/// Runs one operator to its end inside the executor's own task (see `execute`).
+#[allow(clippy::too_many_lines)]
+async fn supervise(
+    control_server: Arc<crate::control_server::ControlServer>,
+    heartbeat_timeout_secs: u64,
+    binary: String,
+    payload: DispatchPayload,
+    mut cancel: CancelToken,
+    mut dropped: CancelToken,
+) -> Result<TaskOutcome, ExecutorError> {
+    let binary = binary.as_str();
+    let payload = &payload;
+    {
         use crate::control_server::ControlEvent;
 
         let stdin_json =
             serde_json::to_string(payload).expect("DispatchPayload serialization should not fail");
 
         // Register before spawning
-        let (mut event_rx, _task_guard) = self
-            .control_server
-            .register(payload.ctx.run_id.clone(), payload.node_id.clone());
+        let (mut event_rx, _task_guard) =
+            control_server.register(payload.ctx.run_id.clone(), payload.node_id.clone());
 
         let mut child = TerminateOnDrop(
             Command::new(binary)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .env("TINYDAG_CONTROL_ENDPOINT", self.control_server.endpoint())
+                .stderr(Stdio::piped())
+                .env("TINYDAG_CONTROL_ENDPOINT", control_server.endpoint())
+                .process_group(0)
                 .spawn()
                 .map_err(|e| ExecutorError::SpawnFailed {
                     node_id: payload.node_id.clone(),
@@ -421,6 +573,16 @@ impl LocalExecutor {
                     source: e,
                 })?,
         );
+
+        // The operator leads its own group; cancel and timeouts kill all of it.
+        let pgid = child.id().expect("just spawned") as i32;
+        // Forward stderr through a pipe: a background group writing to a terminal
+        // could be stopped by SIGTTOU.
+        if let Some(mut err) = child.stderr.take() {
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut err, &mut tokio::io::stderr()).await;
+            });
+        }
 
         {
             let mut stdin = child.stdin.take().unwrap();
@@ -433,7 +595,7 @@ impl LocalExecutor {
         }
 
         let start = Instant::now();
-        let heartbeat_timeout = Duration::from_secs(self.heartbeat_timeout_secs);
+        let heartbeat_timeout = Duration::from_secs(heartbeat_timeout_secs);
 
         loop {
             // Enforce task-level timeout on top of heartbeat timeout.
@@ -447,6 +609,14 @@ impl LocalExecutor {
 
             let event = tokio::select! {
                 biased;
+                () = cancel.cancelled() => {
+                    kill_group_and_wait(&mut child, pgid).await;
+                    return Err(ExecutorError::Cancelled { node_id: payload.node_id.clone() });
+                }
+                () = dropped.cancelled() => {
+                    kill_group_and_wait(&mut child, pgid).await;
+                    return Err(ExecutorError::Cancelled { node_id: payload.node_id.clone() });
+                }
                 event = tokio::time::timeout(wait_dur, event_rx.recv()) => event,
                 status = child.wait() => match queued_terminal_event(&mut event_rx) {
                     Some(event) => Ok(Some(event)),
@@ -512,8 +682,8 @@ impl LocalExecutor {
                 }
 
                 Err(_elapsed) => {
-                    terminate(&mut child).await;
-                    let timeout_secs = payload.timeout_secs.unwrap_or(self.heartbeat_timeout_secs);
+                    kill_group_and_wait(&mut child, pgid).await;
+                    let timeout_secs = payload.timeout_secs.unwrap_or(heartbeat_timeout_secs);
                     return Err(ExecutorError::TaskTimedOut {
                         node_id: payload.node_id.clone(),
                         timeout_secs,
@@ -534,7 +704,7 @@ impl LocalExecutor {
             if let Some(t) = payload.timeout_secs
                 && start.elapsed() >= Duration::from_secs(t)
             {
-                terminate(&mut child).await;
+                kill_group_and_wait(&mut child, pgid).await;
                 return Err(ExecutorError::TaskTimedOut {
                     node_id: payload.node_id.clone(),
                     timeout_secs: t,
@@ -768,6 +938,72 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Livia 046 pin 3: after `Cancelled` comes back, nothing from the attempt's
+    /// group is alive, including a grandchild the task forked. Checked once, with no
+    /// grace: the contract says the terminal comes after the group is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancel_returns_only_after_the_whole_group_is_gone() {
+        use crate::testing::process_alive;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("sleep.pid");
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+        let ex = bash_executor().await;
+        let (handle, token) = CancelToken::pair();
+        let run = tokio::spawn(async move {
+            ex.execute(bash_payload("cancel-me", &cmd, None), token)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read_to_string(&pidfile).is_ok_and(|s| !s.trim().is_empty()) {
+            assert!(Instant::now() < deadline, "the task never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        handle.cancel();
+        let result = run.await.unwrap();
+        assert!(
+            matches!(result, Err(ExecutorError::Cancelled { .. })),
+            "unexpected result: {result:?}"
+        );
+        assert!(
+            !process_alive(pid),
+            "grandchild {pid} outlived the terminal"
+        );
+    }
+
+    /// Livia 051: tasks get `/dev/null` as stdin, so a read sees EOF instead of
+    /// stopping on SIGTTIN.
+    #[tokio::test]
+    async fn task_stdin_is_empty() {
+        let ex = bash_executor().await;
+        let result = ex
+            .dispatch(bash_payload(
+                "stdin",
+                "if read -r line; then exit 3; fi",
+                Some(10),
+            ))
+            .await;
+        assert!(result.is_ok(), "unexpected result: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_never_token_never_fires() {
+        let mut t = CancelToken::never();
+        assert!(!t.is_cancelled());
+        let waited = tokio::time::timeout(Duration::from_millis(50), t.cancelled()).await;
+        assert!(waited.is_err());
+        let (h, mut t) = CancelToken::pair();
+        h.cancel();
+        t.cancelled().await;
+        assert!(t.is_cancelled());
     }
 
     #[tokio::test]
