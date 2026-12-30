@@ -470,7 +470,10 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
 
 /// Waits until no process is left in group `pgid`, SIGKILLing what remains. It
 /// probes before every signal, so if the group is already gone it sends nothing
-/// (the id may have been reused). Past [`GROUP_EXIT_LIMIT`] it counts an overrun
+/// (the id may have been reused). Residual risk: if the leader was the last member,
+/// its group id is free from the moment it is reaped, and another group could take
+/// it in the microseconds before the first probe. Probe-first keeps it to that
+/// window; closing it fully needs a pidfd or a cgroup. Past [`GROUP_EXIT_LIMIT`] it counts an overrun
 /// and keeps waiting.
 async fn clear_group(pgid: i32) {
     #[cfg(unix)]
