@@ -9,6 +9,7 @@ pub mod clock;
 pub mod core;
 pub mod region;
 pub mod tables;
+pub mod timers;
 
 use std::sync::Arc;
 
