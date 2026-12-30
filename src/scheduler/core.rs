@@ -25,6 +25,7 @@ use super::region::{
     task_flags,
 };
 use super::tables::{Caps, Handle, Table, Tables};
+use super::timers::{HeapTimers, Timer, TimerKind, Timers};
 
 /// One thing that happened to the scheduler.
 #[derive(Debug, Clone)]
@@ -62,6 +63,8 @@ pub enum Input {
     Cancel {
         run_id: [u8; 16],
     },
+    /// Nothing but time passing: fires due timers (every input does that first).
+    Tick,
 }
 
 /// Why a task attempt failed (`TaskRow.error`). Both fail the run the same way.
@@ -70,6 +73,17 @@ pub mod error_code {
     pub const FAILED: u8 = 1;
     /// The process exited without reporting a result.
     pub const EXITED_NO_REPORT: u8 = 2;
+    /// The attempt ran past its node's `timeout_secs`.
+    pub const TIMED_OUT: u8 = 3;
+}
+
+/// Why the core asks for an attempt to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// The run is stopping (fail-fast or `Cancel`).
+    Stop,
+    /// The attempt passed its deadline; a retry, if any, is a new attempt.
+    TimedOut,
 }
 
 /// How a run ended. Fixed by the event that started the stop (first cause wins).
@@ -119,12 +133,14 @@ pub enum Effect {
         run_id: [u8; 16],
         outcome: RunOutcome,
     },
-    /// Stop attempt `attempt` of node `node`; its terminal report still comes back.
+    /// Stop attempt `attempt` of node `node`. After `Stop` its terminal report still
+    /// comes back; after `TimedOut` the attempt is already written off.
     Cancel {
         run_id: [u8; 16],
         node: u16,
         task: Handle,
         attempt: u64,
+        reason: CancelReason,
     },
     /// Start attempt `attempt` of node `node` of the run.
     Dispatch {
@@ -197,6 +213,7 @@ pub enum CoreError {
 /// - `ring`: the ready ring of tasks to dispatch (loop memory, rebuilt from Ready rows;
 ///   `task_flags::IN_RING` in the row keeps it free of duplicates);
 /// - `outputs`: task outputs (Phase 7 writes them to disk);
+/// - `timers`: retry and deadline wake-ups (hints; rebuilt from `deadline_ms`);
 /// - `budget` / `in_use`: dispatch slots (in_use rebuilt from Dispatched rows);
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
@@ -207,6 +224,7 @@ pub struct Core {
     by_name: BTreeMap<String, Handle>,
     runs: BTreeMap<[u8; 16], Handle>,
     ring: VecDeque<Handle>,
+    timers: HeapTimers,
     outputs: Outputs,
     budget: u32,
     in_use: u32,
@@ -222,6 +240,7 @@ impl Core {
             by_name: BTreeMap::new(),
             runs: BTreeMap::new(),
             ring: VecDeque::new(),
+            timers: HeapTimers::new(),
             outputs: Outputs::default(),
             budget: u32::MAX,
             in_use: 0,
@@ -257,7 +276,14 @@ impl Core {
         // Every `now as u64` below relies on this: the clamp starts at 0.
         debug_assert!(now >= 0);
         self.tables.tick_begin(now as u64);
+        // Due timers fire first, before the input (design/09 §The loop).
+        let mut due = Vec::new();
+        self.timers.drain_due(now, 4096, &mut due);
+        for tm in due {
+            self.fire(tm, now, effects);
+        }
         let result = match input {
+            Input::Tick => Ok(()),
             Input::Register(dag) => self.register(dag, effects),
             Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits, now, effects),
             Input::Trigger { dag_id, run_id } => self.trigger(&dag_id, run_id, now, effects),
@@ -537,7 +563,14 @@ impl Core {
                 .tables
                 .handle_at(Table::Run, run_idx)
                 .expect("task's run is live");
-            let run_id = self.tables.run(run).expect("live").run_id;
+            let r = *self.tables.run(run).expect("live");
+            let run_id = r.run_id;
+            let (_, _, timeout) = self.policy(r.dag, node);
+            let deadline = timeout.map_or(0, |s| now + s);
+            self.tables.task_mut(t).expect("live").deadline_ms = deadline as u64;
+            if deadline != 0 {
+                self.arm(TimerKind::Deadline, t, attempt, deadline);
+            }
             self.in_use += 1;
             effects.push(Effect::Dispatch {
                 run_id,
@@ -606,7 +639,12 @@ impl Core {
         }
         match row.state {
             TaskState::DISPATCHED | TaskState::RUNNING | TaskState::CANCELLING => Ok(Some(row)),
+            // RetryWait/Ready/Pending with this attempt: it already failed (or timed out)
+            // and a retry is coming, so a late report for it is a duplicate too.
             TaskState::DONE | TaskState::FAILED | TaskState::CANCELLED => Ok(None),
+            TaskState::RETRY_WAIT | TaskState::READY | TaskState::PENDING if row.attempt > 0 => {
+                Ok(None)
+            }
             _ => Err(CoreError::StaleTask),
         }
     }
@@ -626,16 +664,45 @@ impl Core {
             return Ok(());
         };
         if row.state == TaskState::CANCELLING {
+            self.tables.task_mut(t).expect("live").error = error;
             return self.task_cancelled(t, now, effects);
         }
+        self.in_use -= 1;
+        self.attempt_failed(t, error, now, effects)
+    }
+
+    /// The current attempt is over and failed (its slot is already released): retry
+    /// if the node has attempts left, otherwise the task is Failed and the run stops.
+    fn attempt_failed(
+        &mut self,
+        t: Handle,
+        error: u8,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let row = *self.tables.task(t).expect("live");
         let run = self
             .tables
             .handle_at(Table::Run, row.run)
             .expect("task's run is live");
+        let dag = self.tables.run(run).expect("live").dag;
+        let (max_attempts, delay, _) = self.policy(dag, row.node);
         let tr = self.tables.task_mut(t).expect("live");
-        tr.state = TaskState::FAILED;
         tr.error = error;
-        self.in_use -= 1;
+        if u32::from(tr.retries_used) + 1 < max_attempts && tr.retries_used < u8::MAX {
+            tr.retries_used += 1;
+            tr.deadline_ms = 0;
+            if delay == 0 {
+                self.make_ready(t);
+            } else {
+                let tr = self.tables.task_mut(t).expect("live");
+                tr.state = TaskState::RETRY_WAIT;
+                tr.deadline_ms = (now + delay) as u64;
+                self.arm(TimerKind::Retry, t, row.attempt, now + delay);
+            }
+            return Ok(());
+        }
+        tr.state = TaskState::FAILED;
         let rr = self.tables.run_mut(run).expect("live");
         rr.remaining -= 1;
         rr.failed_node = row.node;
@@ -679,7 +746,7 @@ impl Core {
                 .expect("running run has its block");
             let row = self.tables.task_mut(t).expect("live");
             match row.state {
-                TaskState::PENDING | TaskState::READY => {
+                TaskState::PENDING | TaskState::READY | TaskState::RETRY_WAIT => {
                     row.state = TaskState::SKIPPED;
                     skipped += 1;
                 }
@@ -690,6 +757,7 @@ impl Core {
                         node: row.node,
                         task: t,
                         attempt: row.attempt,
+                        reason: CancelReason::Stop,
                     });
                 }
                 _ => {}
@@ -738,6 +806,71 @@ impl Core {
                 self.finish_if_drained(run, now, effects)
             }
             _ => Ok(()),
+        }
+    }
+
+    /// A node's `(max_attempts, delay_ms, timeout_ms)`. `max_attempts` counts the
+    /// first attempt, and 0 is treated as 1.
+    fn policy(&self, dag: u32, node: u16) -> (u32, i64, Option<i64>) {
+        let plan = self.plans[dag as usize]
+            .as_ref()
+            .expect("live dag has a plan");
+        let n = plan.node(u32::from(node));
+        let ms = |s: u64| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX / 2);
+        (
+            n.retry.max_attempts.max(1),
+            ms(n.retry.delay_secs),
+            n.timeout_secs.map(ms),
+        )
+    }
+
+    fn arm(&mut self, kind: TimerKind, t: Handle, attempt: u64, due_ms: i64) {
+        self.timers.schedule(Timer {
+            due_ms,
+            kind,
+            idx: t.idx,
+            generation: t.generation,
+            attempt,
+        });
+    }
+
+    /// Applies one fired timer if the row still agrees (the `Timers` contract):
+    /// same generation and attempt, a state that matches the kind, and
+    /// `deadline_ms == due_ms`. Anything else is a stale hint and is dropped.
+    fn fire(&mut self, tm: Timer, now: i64, effects: &mut Vec<Effect>) {
+        let t = Handle {
+            idx: tm.idx,
+            generation: tm.generation,
+        };
+        let Some(row) = self.tables.task(t).copied() else {
+            return;
+        };
+        if row.attempt != tm.attempt || row.deadline_ms != tm.due_ms as u64 {
+            return;
+        }
+        match (tm.kind, row.state) {
+            (TimerKind::Retry, TaskState::RETRY_WAIT) => {
+                self.tables.task_mut(t).expect("live").deadline_ms = 0;
+                self.make_ready(t);
+            }
+            (TimerKind::Deadline, TaskState::DISPATCHED | TaskState::RUNNING) => {
+                let run = self
+                    .tables
+                    .handle_at(Table::Run, row.run)
+                    .expect("task's run is live");
+                let run_id = self.tables.run(run).expect("live").run_id;
+                effects.push(Effect::Cancel {
+                    run_id,
+                    node: row.node,
+                    task: t,
+                    attempt: row.attempt,
+                    reason: CancelReason::TimedOut,
+                });
+                self.in_use -= 1;
+                self.attempt_failed(t, error_code::TIMED_OUT, now, effects)
+                    .expect("a dispatched task's run is running");
+            }
+            _ => {}
         }
     }
 
@@ -1589,6 +1722,151 @@ mod tests {
             let a = random_interleaving(seed * 0x9E37_79B9);
             assert!(a == random_interleaving(seed * 0x9E37_79B9), "seed {seed}");
         }
+    }
+
+    /// A one-node DAG "r" with the given retry policy and timeout (seconds).
+    fn retry_dag(max_attempts: u32, delay_secs: u64, timeout: Option<u64>) -> Arc<DagDef> {
+        let mut d = (*dag_n("r", 1)).clone();
+        d.nodes[0].retry.max_attempts = max_attempts;
+        d.nodes[0].retry.delay_secs = delay_secs;
+        d.nodes[0].timeout_secs = timeout;
+        d.version_hash = d.compute_version_hash();
+        Arc::new(d)
+    }
+
+    fn retry_core(max_attempts: u32, delay_secs: u64, timeout: Option<u64>) -> Core {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(
+            &mut c,
+            Input::Register(retry_dag(max_attempts, delay_secs, timeout)),
+            1,
+        );
+        c
+    }
+
+    fn timed_out(fx: &[Effect]) -> Vec<u64> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Cancel {
+                    attempt,
+                    reason: CancelReason::TimedOut,
+                    ..
+                } => Some(*attempt),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retry_waits_its_delay_then_dispatches_a_new_attempt() {
+        let mut c = retry_core(2, 5, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        let fx = step(&mut c, fail(d.1, d.2), 11);
+        assert!(fx.is_empty(), "no finish, no dispatch: {fx:?}");
+        assert_eq!(c.in_use, 0, "the failed attempt's slot is back");
+        assert_eq!(c.tables().task(d.1).unwrap().state, TaskState::RETRY_WAIT);
+        assert!(step(&mut c, Input::Tick, 5010).is_empty(), "not yet");
+        let again = dispatched(&step(&mut c, Input::Tick, 5011));
+        assert_eq!(again.len(), 1);
+        assert!(again[0].2 > d.2, "a new attempt");
+        let fx = step(&mut c, ok(d.1, again[0].2, 0), 5012);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Succeeded)]);
+    }
+
+    #[test]
+    fn retries_run_out_then_fail_fast() {
+        let mut c = retry_core(2, 0, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        let again = dispatched(&step(&mut c, fail(d.1, d.2), 11));
+        assert_eq!(again.len(), 1, "no delay: dispatched in the same tick");
+        let fx = step(&mut c, fail(d.1, again[0].2), 12);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
+        assert_eq!(c.in_use, 0);
+    }
+
+    #[test]
+    fn deadline_times_out_and_retries() {
+        let mut c = retry_core(2, 0, Some(1));
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        assert!(step(&mut c, Input::Tick, 1009).is_empty());
+        let fx = step(&mut c, Input::Tick, 1010);
+        assert_eq!(timed_out(&fx), [d.2]);
+        let again = dispatched(&fx);
+        assert_eq!(again.len(), 1);
+        assert_eq!(c.tables().task(d.1).unwrap().error, error_code::TIMED_OUT);
+        let mut fx = Vec::new();
+        assert_eq!(
+            c.handle(ok(d.1, d.2, 0), 1011, &mut fx),
+            Err(CoreError::StaleTask),
+            "the timed-out attempt is written off"
+        );
+        // The second attempt also times out: no attempts left, the run fails.
+        let fx = step(&mut c, Input::Tick, 2010);
+        assert_eq!(timed_out(&fx), [again[0].2]);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
+        assert_eq!(c.in_use, 0);
+    }
+
+    /// Livia 034: a Deadline entry must not fire during RetryWait, even when its
+    /// `due_ms` and attempt match the row (the retry is due the same millisecond).
+    #[test]
+    fn stale_deadline_is_ignored_during_retry_wait() {
+        let mut c = retry_core(3, 1, Some(1));
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        step(&mut c, fail(d.1, d.2), 10); // retry due 1010 == the old deadline
+        let fx = step(&mut c, Input::Tick, 1010);
+        assert!(timed_out(&fx).is_empty(), "the Deadline was stale: {fx:?}");
+        assert_eq!(dispatched(&fx).len(), 1, "the Retry fired exactly once");
+        let t = c.tables().task(d.1).unwrap();
+        assert_eq!((t.retries_used, t.error), (1, error_code::FAILED));
+    }
+
+    /// Livia 034, the reverse: a Retry entry must not fire while Dispatched.
+    #[test]
+    fn stale_retry_is_ignored_while_dispatched() {
+        let mut c = retry_core(2, 0, Some(1));
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        // A Retry hint that matches the row in everything but state.
+        c.arm(TimerKind::Retry, d.1, d.2, 1010);
+        let fx = step(&mut c, Input::Tick, 1010);
+        assert_eq!(timed_out(&fx), [d.2], "only the Deadline counts");
+        assert_eq!(dispatched(&fx).len(), 1, "one retry, not two");
+    }
+
+    #[test]
+    fn cancel_skips_a_task_waiting_to_retry() {
+        let mut c = retry_core(2, 60, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        step(&mut c, fail(d.1, d.2), 11);
+        let fx = step(&mut c, cancel(1), 12);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Cancelled)]);
+        assert!(
+            step(&mut c, Input::Tick, 60_011).is_empty(),
+            "retry is stale"
+        );
+    }
+
+    /// Livia 028 nit: a failure while Cancelling keeps its error code.
+    #[test]
+    fn failure_while_cancelling_keeps_its_error() {
+        let mut c = Core::new(caps(8)).unwrap();
+        let mid = diamond_middle(&mut c);
+        step(&mut c, cancel(9), 12);
+        let fx = step(
+            &mut c,
+            Input::TaskFailed {
+                task: mid[0].1,
+                attempt: mid[0].2,
+                error: error_code::EXITED_NO_REPORT,
+            },
+            13,
+        );
+        assert!(finished(&fx).is_empty(), "the sibling is still in flight");
+        let t = *c.tables().task(mid[0].1).unwrap();
+        assert_eq!(
+            (t.state, t.error),
+            (TaskState::CANCELLED, error_code::EXITED_NO_REPORT)
+        );
     }
 
     fn one_row_core() -> Core {
