@@ -184,6 +184,7 @@ pub enum CoreError {
     #[error("task handle or attempt is stale")]
     StaleTask,
     /// `Cancel` for a run_id that is not queued or running.
+    #[error("no queued or running run with this run_id")]
     UnknownRun,
 }
 
