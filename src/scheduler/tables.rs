@@ -258,6 +258,18 @@ impl Tables {
         Ok(Handle { idx, generation })
     }
 
+    /// The current handle of live slot `idx` in a Pipe/Dag/Run table, if it is live.
+    pub fn handle_at(&self, t: Table, idx: u32) -> Option<Handle> {
+        if idx >= self.hdr().tables[t as usize].cap {
+            return None;
+        }
+        let h = Handle {
+            idx,
+            generation: self.generation_of(t, idx),
+        };
+        self.is_current(t, h).then_some(h)
+    }
+
     /// True if `alloc(t)` would succeed. Lets callers check every table they need before
     /// writing anything, so a capacity error leaves the region untouched.
     pub fn can_alloc(&self, t: Table) -> bool {
