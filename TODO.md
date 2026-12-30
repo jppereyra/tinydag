@@ -51,6 +51,11 @@
       `_run_id`, `_run_date`, `_run_datetime`, `_run_date_nodash`, `_run_year`,
       `_run_month`, `_run_day`, `_scheduled_at`, `_trigger_type`, `_dag_id`,
       `_pipeline_id`, `_dag_version`.
+- [ ] Restore (plan Phase 7): the semantic pass must check the allocators the region
+      tests trust today. Walk each slot free list against `occupied` (every listed slot
+      unoccupied, no cycles, length == hwm - live - retired). Walk each block class list
+      against live runs' blocks (no overlap, rows conserved). Do **not** assume block
+      starts are aligned to their class; bump allocation doesn't align them.
 
 ### CLI
 - [ ] `tinydag status <run_id>` -- show run state
