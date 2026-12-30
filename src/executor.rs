@@ -734,6 +734,9 @@ async fn supervise(
     .await;
     // Whatever the outcome, nothing from the attempt may outlive its terminal: a
     // task can exit normally and leave a background process in the group.
+    // On an early return (`?`) with the leader still unreaped, `TerminateOnDrop`
+    // signals it and drops the `Child`; until tokio's orphan reaper collects that
+    // zombie, the probe still sees the group, so this waits a little longer. Safe.
     if let Some(pgid) = group {
         clear_group(pgid).await;
     }
