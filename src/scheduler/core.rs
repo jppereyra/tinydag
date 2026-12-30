@@ -21,7 +21,8 @@ use crate::plan::Plan;
 
 use super::blocks::{BlockError, class_of};
 use super::region::{
-    Lifecycle, NONE_U32, Overlap, RunState, TaskState, Trigger as RowTrigger, task_flags,
+    Lifecycle, NONE_U32, Overlap, RunRow, RunState, TaskRow, TaskState, Trigger as RowTrigger,
+    task_flags,
 };
 use super::tables::{Caps, Handle, Table, Tables};
 
@@ -50,6 +51,33 @@ pub enum Input {
         attempt: u64,
         outputs: serde_json::Value,
     },
+    /// The current attempt of a dispatched task failed. `error` is an [`error_code`].
+    TaskFailed {
+        task: Handle,
+        attempt: u64,
+        error: u8,
+    },
+    /// Stops a run. A queued run leaves the queue; a running one is stopped like
+    /// fail-fast and finishes once its in-flight tasks report.
+    Cancel {
+        run_id: [u8; 16],
+    },
+}
+
+/// Why a task attempt failed (`TaskRow.error`). Both fail the run the same way.
+pub mod error_code {
+    /// The task reported a failure.
+    pub const FAILED: u8 = 1;
+    /// The process exited without reporting a result.
+    pub const EXITED_NO_REPORT: u8 = 2;
+}
+
+/// How a run ended. Fixed by the event that started the stop (first cause wins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
 }
 
 /// Per-pipeline admission limits (design/09 D1). Default: one active, one queued, queue.
@@ -89,6 +117,14 @@ pub enum Effect {
     },
     RunFinished {
         run_id: [u8; 16],
+        outcome: RunOutcome,
+    },
+    /// Stop attempt `attempt` of node `node`; its terminal report still comes back.
+    Cancel {
+        run_id: [u8; 16],
+        node: u16,
+        task: Handle,
+        attempt: u64,
     },
     /// Start attempt `attempt` of node `node` of the run.
     Dispatch {
@@ -147,6 +183,8 @@ pub enum CoreError {
     TaskCapacity,
     #[error("task handle or attempt is stale")]
     StaleTask,
+    /// `Cancel` for a run_id that is not queued or running.
+    UnknownRun,
 }
 
 /// The scheduler's state. Everything mutable is in the region (`tables`), except this
@@ -231,6 +269,12 @@ impl Core {
                 attempt,
                 outputs,
             } => self.task_succeeded(task, attempt, outputs, now, effects),
+            Input::TaskFailed {
+                task,
+                attempt,
+                error,
+            } => self.task_failed(task, attempt, error, now, effects),
+            Input::Cancel { run_id } => self.cancel(run_id, now, effects),
         };
         // The pump runs inside the tick, after the input, on every path.
         self.pump(now, effects);
@@ -514,11 +558,11 @@ impl Core {
         now: i64,
         effects: &mut Vec<Effect>,
     ) -> Result<(), CoreError> {
-        let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
-        if row.attempt != attempt
-            || !matches!(row.state, TaskState::DISPATCHED | TaskState::RUNNING)
-        {
-            return Err(CoreError::StaleTask); // duplicates and superseded: slice 4
+        let Some(row) = self.in_flight(t, attempt)? else {
+            return Ok(()); // duplicate terminal: re-acked, nothing written
+        };
+        if row.state == TaskState::CANCELLING {
+            return self.task_cancelled(t, now, effects);
         }
         let run = self
             .tables
@@ -550,6 +594,180 @@ impl Core {
         Ok(())
     }
 
+    /// The task row if `(t, attempt)` is in flight; `None` for a duplicate terminal of
+    /// that attempt (re-acked, writes nothing); `StaleTask` for anything else.
+    fn in_flight(&self, t: Handle, attempt: u64) -> Result<Option<TaskRow>, CoreError> {
+        let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
+        if row.attempt != attempt {
+            return Err(CoreError::StaleTask);
+        }
+        match row.state {
+            TaskState::DISPATCHED | TaskState::RUNNING | TaskState::CANCELLING => Ok(Some(row)),
+            TaskState::DONE | TaskState::FAILED | TaskState::CANCELLED => Ok(None),
+            _ => Err(CoreError::StaleTask),
+        }
+    }
+
+    /// The current attempt failed: the task is Failed and the run stops (fail-fast) with
+    /// outcome Failed, unless it was already stopping. A failure while Cancelling is
+    /// cancellation debris and does not change the outcome.
+    fn task_failed(
+        &mut self,
+        t: Handle,
+        attempt: u64,
+        error: u8,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let Some(row) = self.in_flight(t, attempt)? else {
+            return Ok(());
+        };
+        if row.state == TaskState::CANCELLING {
+            return self.task_cancelled(t, now, effects);
+        }
+        let run = self
+            .tables
+            .handle_at(Table::Run, row.run)
+            .expect("task's run is live");
+        let tr = self.tables.task_mut(t).expect("live");
+        tr.state = TaskState::FAILED;
+        tr.error = error;
+        self.in_use -= 1;
+        let rr = self.tables.run_mut(run).expect("live");
+        rr.remaining -= 1;
+        rr.failed_node = row.node;
+        self.stop_run(run, RunState::FAILING, effects);
+        self.finish_if_drained(run, now, effects)
+    }
+
+    /// A Cancelling task reported (any terminal): Cancelled, slot released.
+    fn task_cancelled(
+        &mut self,
+        t: Handle,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let row = self.tables.task_mut(t).expect("checked");
+        row.state = TaskState::CANCELLED;
+        let run_idx = row.run;
+        let run = self
+            .tables
+            .handle_at(Table::Run, run_idx)
+            .expect("task's run is live");
+        self.in_use -= 1;
+        self.tables.run_mut(run).expect("live").remaining -= 1;
+        self.finish_if_drained(run, now, effects)
+    }
+
+    /// Starts the stopping walk once (first cause wins: the outcome is written here, not
+    /// when the run drains). Pending/Ready → Skipped; Dispatched/Running → Cancelling
+    /// plus a `Cancel` effect. A run already stopping is left as it is.
+    fn stop_run(&mut self, run: Handle, cause: RunState, effects: &mut Vec<Effect>) {
+        let r = *self.tables.run(run).expect("live");
+        if r.state != RunState::RUNNING {
+            return;
+        }
+        self.tables.run_mut(run).expect("live").state = cause;
+        let mut skipped = 0u16;
+        for i in 0..self.n_nodes(r.dag) {
+            let t = self
+                .tables
+                .task_handle(run, i as u16)
+                .expect("running run has its block");
+            let row = self.tables.task_mut(t).expect("live");
+            match row.state {
+                TaskState::PENDING | TaskState::READY => {
+                    row.state = TaskState::SKIPPED;
+                    skipped += 1;
+                }
+                TaskState::DISPATCHED | TaskState::RUNNING => {
+                    row.state = TaskState::CANCELLING;
+                    effects.push(Effect::Cancel {
+                        run_id: r.run_id,
+                        node: row.node,
+                        task: t,
+                        attempt: row.attempt,
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.tables.run_mut(run).expect("live").remaining -= skipped;
+    }
+
+    fn finish_if_drained(
+        &mut self,
+        run: Handle,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        if self.tables.run(run).expect("live").remaining == 0 {
+            self.finish(run, now, effects)?;
+        }
+        Ok(())
+    }
+
+    /// `Cancel`: a queued run is unlinked and freed (it held no slot and no tasks); a
+    /// running one starts the stopping walk; a stopping one is unchanged (first cause
+    /// wins). Unknown and finished run_ids are `UnknownRun` and write nothing.
+    fn cancel(
+        &mut self,
+        run_id: [u8; 16],
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let run = *self.runs.get(&run_id).ok_or(CoreError::UnknownRun)?;
+        let r = *self.tables.run(run).expect("runs holds live handles");
+        match r.state {
+            RunState::QUEUED => {
+                self.unqueue(run, &r);
+                let d = self.tables.handle_at(Table::Dag, r.dag).expect("live");
+                self.tables.dag_mut(d).expect("live").refs -= 1;
+                self.tables.free(Table::Run, run).expect("current");
+                self.runs.remove(&run_id);
+                effects.push(Effect::RunFinished {
+                    run_id,
+                    outcome: RunOutcome::Cancelled,
+                });
+                Ok(())
+            }
+            RunState::RUNNING => {
+                self.stop_run(run, RunState::CANCELLING, effects);
+                self.finish_if_drained(run, now, effects)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Unlinks a queued run from its pipeline's FIFO (O(queue length)).
+    fn unqueue(&mut self, run: Handle, r: &RunRow) {
+        let p = self
+            .tables
+            .handle_at(Table::Pipe, r.pipeline)
+            .expect("a run's pipeline is live");
+        let pipe = *self.tables.pipe(p).expect("live");
+        let (mut prev, mut cur) = (NONE_U32, pipe.q_head);
+        while cur != run.idx {
+            prev = cur;
+            let h = self
+                .tables
+                .handle_at(Table::Run, cur)
+                .expect("queued run is live");
+            cur = self.tables.run(h).expect("live").next;
+        }
+        if prev == NONE_U32 {
+            self.tables.pipe_mut(p).expect("live").q_head = r.next;
+        } else {
+            let h = self.tables.handle_at(Table::Run, prev).expect("live");
+            self.tables.run_mut(h).expect("live").next = r.next;
+        }
+        let pm = self.tables.pipe_mut(p).expect("live");
+        if pm.q_tail == run.idx {
+            pm.q_tail = prev;
+        }
+        pm.queued -= 1;
+    }
+
     /// Output of `node` in a live run (outputs are dropped when the run is freed).
     pub fn output(&self, run_id: [u8; 16], node: u16) -> Option<serde_json::Value> {
         self.outputs.get(run_id, node)
@@ -563,9 +781,12 @@ impl Core {
         effects: &mut Vec<Effect>,
     ) -> Result<(), CoreError> {
         let r = *self.tables.run(run).ok_or(CoreError::StaleRun)?;
-        if r.state != RunState::RUNNING {
-            return Err(CoreError::StaleRun); // only running runs finish
-        }
+        let outcome = match r.state {
+            RunState::RUNNING => RunOutcome::Succeeded,
+            RunState::FAILING => RunOutcome::Failed,
+            RunState::CANCELLING => RunOutcome::Cancelled,
+            _ => return Err(CoreError::StaleRun), // only admitted runs finish
+        };
         let p = self
             .tables
             .handle_at(Table::Pipe, r.pipeline)
@@ -575,7 +796,10 @@ impl Core {
         self.tables.free(Table::Run, run).expect("current");
         self.runs.remove(&r.run_id);
         self.outputs.remove_run(r.run_id);
-        effects.push(Effect::RunFinished { run_id: r.run_id });
+        effects.push(Effect::RunFinished {
+            run_id: r.run_id,
+            outcome,
+        });
         self.tables.pipe_mut(p).expect("live").active -= 1;
         // Freed task rows may unblock any pipeline's queue, not just this one: try
         // them all in `by_name` order (deterministic). Slice 5's global admission list
@@ -880,7 +1104,10 @@ mod tests {
         let fx = done(&mut c, r1, 20);
         assert_eq!(
             fx[0],
-            Effect::RunFinished { run_id: [1; 16] },
+            Effect::RunFinished {
+                run_id: [1; 16],
+                outcome: RunOutcome::Succeeded
+            },
             "release first"
         );
         assert_eq!(started(&fx), [[2; 16]], "then admit the head");
@@ -899,7 +1126,13 @@ mod tests {
         step(&mut c, trig("a", 2), 11);
         let t = c.tables().task_handle(r1, 0).unwrap();
         let fx = done(&mut c, r1, 12);
-        assert_eq!(fx[0], Effect::RunFinished { run_id: [1; 16] });
+        assert_eq!(
+            fx[0],
+            Effect::RunFinished {
+                run_id: [1; 16],
+                outcome: RunOutcome::Succeeded
+            }
+        );
         assert_eq!(started(&fx), [[2; 16]]);
         let again = c.handle(ok(t, 1, 0), 13, &mut Vec::new());
         assert_eq!(
@@ -1029,7 +1262,13 @@ mod tests {
         let d3 = dispatched(&step(&mut c, ok(d12[1].1, 1, 2), 13));
         assert_eq!(d3.iter().map(|x| x.0).collect::<Vec<_>>(), [3]);
         let fx = step(&mut c, ok(d3[0].1, 1, 3), 14);
-        assert_eq!(fx, [Effect::RunFinished { run_id: [9; 16] }]);
+        assert_eq!(
+            fx,
+            [Effect::RunFinished {
+                run_id: [9; 16],
+                outcome: RunOutcome::Succeeded
+            }]
+        );
         assert_eq!(c.output([9; 16], 0), None, "outputs go with the run");
         assert_eq!(
             c.tables().hdr().alloc[Table::Task as usize].live,
@@ -1065,15 +1304,283 @@ mod tests {
         step(&mut c, ok(t, 1, 0), 12);
         let before = region_minus_loop_line(&c);
         let mut fx = Vec::new();
-        assert_eq!(
-            c.handle(ok(t, 1, 0), 13, &mut fx),
-            Err(CoreError::StaleTask)
-        );
+        assert_eq!(c.handle(ok(t, 1, 0), 13, &mut fx), Ok(()), "re-acked");
         assert!(fx.is_empty());
         assert!(
             region_minus_loop_line(&c) == before,
             "duplicate success wrote"
         );
+    }
+
+    fn fail(t: Handle, attempt: u64) -> Input {
+        Input::TaskFailed {
+            task: t,
+            attempt,
+            error: error_code::FAILED,
+        }
+    }
+
+    fn cancel(n: u8) -> Input {
+        Input::Cancel { run_id: [n; 16] }
+    }
+
+    fn cancels(fx: &[Effect]) -> Vec<u16> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Cancel { node, .. } => Some(*node),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finished(fx: &[Effect]) -> Vec<([u8; 16], RunOutcome)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::RunFinished { run_id, outcome } => Some((*run_id, *outcome)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A diamond run whose root succeeded: returns nodes 1 and 2 as dispatched.
+    fn diamond_middle(c: &mut Core) -> Vec<(u16, Handle, u64)> {
+        step(c, Input::Register(diamond("d")), 1);
+        let root = dispatched(&step(c, trig("d", 9), 10))[0];
+        let mid = dispatched(&step(c, ok(root.1, root.2, 0), 11));
+        assert_eq!(mid.iter().map(|m| m.0).collect::<Vec<_>>(), [1, 2]);
+        mid
+    }
+
+    #[test]
+    fn fail_fast_waits_for_the_long_sibling() {
+        let mut c = Core::new(caps(8)).unwrap();
+        let mid = diamond_middle(&mut c);
+        let fx = step(&mut c, fail(mid[0].1, mid[0].2), 12);
+        assert_eq!(cancels(&fx), [2], "the sibling is told to stop");
+        assert!(finished(&fx).is_empty(), "not drained yet");
+        let sink = c.tables().task_handle(c.runs[&[9; 16]], 3).unwrap();
+        assert_eq!(c.tables().task(sink).unwrap().state, TaskState::SKIPPED);
+        assert_eq!(c.in_use, 1, "the sibling still holds its slot");
+        // The sibling's success arrives late: it counts as cancelled.
+        let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 13);
+        assert_eq!(finished(&fx), [([9; 16], RunOutcome::Failed)]);
+        assert_eq!(c.in_use, 0);
+        assert!(
+            c.output([9; 16], 2).is_none(),
+            "outputs dropped with the run"
+        );
+    }
+
+    #[test]
+    fn exited_no_report_fails_like_a_failure() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(dag("a")), 1);
+        let t = dispatched(&step(&mut c, trig("a", 1), 10))[0];
+        let fx = step(
+            &mut c,
+            Input::TaskFailed {
+                task: t.1,
+                attempt: t.2,
+                error: error_code::EXITED_NO_REPORT,
+            },
+            11,
+        );
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
+    }
+
+    #[test]
+    fn cancel_mid_diamond_drains_then_finishes_cancelled() {
+        let mut c = Core::new(caps(8)).unwrap();
+        let mid = diamond_middle(&mut c);
+        let fx = step(&mut c, cancel(9), 12);
+        assert_eq!(cancels(&fx), [1, 2]);
+        assert!(finished(&fx).is_empty());
+        // A failure while Cancelling is debris: the outcome stays Cancelled.
+        let fx = step(&mut c, fail(mid[0].1, mid[0].2), 13);
+        assert!(cancels(&fx).is_empty(), "no second walk");
+        assert!(finished(&fx).is_empty());
+        let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 14);
+        assert_eq!(finished(&fx), [([9; 16], RunOutcome::Cancelled)]);
+        assert_eq!(c.in_use, 0);
+    }
+
+    /// Sibilla's rule (026): first cause wins, and a second stop writes nothing.
+    #[test]
+    fn cancel_after_fail_fast_changes_nothing() {
+        let mut c = Core::new(caps(8)).unwrap();
+        let mid = diamond_middle(&mut c);
+        step(&mut c, fail(mid[0].1, mid[0].2), 12);
+        let before = region_minus_loop_line(&c);
+        let mut fx = Vec::new();
+        assert_eq!(c.handle(cancel(9), 13, &mut fx), Ok(()));
+        assert!(fx.is_empty(), "no double Cancel");
+        assert!(region_minus_loop_line(&c) == before, "second stop wrote");
+        // A duplicate of the failure is re-acked and writes nothing too.
+        assert_eq!(c.handle(fail(mid[0].1, mid[0].2), 14, &mut fx), Ok(()));
+        assert!(fx.is_empty());
+        assert!(region_minus_loop_line(&c) == before, "duplicate wrote");
+        let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 15);
+        assert_eq!(finished(&fx), [([9; 16], RunOutcome::Failed)]);
+    }
+
+    #[test]
+    fn cancel_unknown_or_finished_run_writes_nothing() {
+        let mut c = core_with(limits("a", 1, 1, Overlap::QUEUE));
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        done(&mut c, r1, 11);
+        for id in [1, 7] {
+            let before = region_minus_loop_line(&c);
+            let mut fx = Vec::new();
+            assert_eq!(
+                c.handle(cancel(id), 12, &mut fx),
+                Err(CoreError::UnknownRun)
+            );
+            assert!(fx.is_empty());
+            assert!(region_minus_loop_line(&c) == before);
+        }
+    }
+
+    /// Livia 025.1: a queued run leaves the FIFO (head, middle or tail), holds no slot,
+    /// and gets no Cancel effect.
+    #[test]
+    fn cancel_queued_runs_unlinks_them() {
+        let mut c = core_with(limits("a", 1, 4, Overlap::QUEUE));
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        for n in 2..=5 {
+            step(&mut c, trig("a", n), 10 + i64::from(n));
+        }
+        for (n, now) in [(3, 20), (2, 21), (5, 22)] {
+            let fx = step(&mut c, cancel(n), now);
+            assert_eq!(
+                fx,
+                [Effect::RunFinished {
+                    run_id: [n; 16],
+                    outcome: RunOutcome::Cancelled,
+                }]
+            );
+        }
+        let p = c.by_name["a"];
+        let pipe = *c.tables().pipe(p).unwrap();
+        assert_eq!(
+            (pipe.active, pipe.queued),
+            (1, 1),
+            "only run 4 still queued"
+        );
+        assert_eq!(started(&done(&mut c, r1, 30)), [[4; 16]]);
+        let r4 = c.runs[&[4; 16]];
+        assert!(started(&done(&mut c, r4, 31)).is_empty(), "queue is empty");
+        let pipe = *c.tables().pipe(p).unwrap();
+        assert_eq!((pipe.q_head, pipe.q_tail), (NONE_U32, NONE_U32));
+        // The FIFO still works after the unlinks.
+        step(&mut c, trig("a", 6), 32);
+        assert!(matches!(
+            step(&mut c, trig("a", 7), 33)[..],
+            [Effect::RunQueued { .. }]
+        ));
+    }
+
+    /// Livia 025.4: the last in-flight terminal of a stopped run frees its rows and must
+    /// wake other pipelines' queues, like a normal finish.
+    #[test]
+    fn drained_cancel_wakes_other_pipelines() {
+        let mut c = one_row_core();
+        step(&mut c, Input::Register(dag("a")), 1);
+        step(&mut c, Input::Register(dag("b")), 2);
+        let t = dispatched(&step(&mut c, trig("b", 1), 10))[0];
+        step(&mut c, trig("a", 2), 11);
+        assert_eq!(cancels(&step(&mut c, cancel(1), 12)), [0]);
+        let fx = step(&mut c, fail(t.1, t.2), 13);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Cancelled)]);
+        assert_eq!(started(&fx), [[2; 16]]);
+    }
+
+    /// Tiny xorshift so the interleaving test needs no new dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+    }
+
+    /// Feeds a random interleaving of trigger / success / fail / cancel / duplicate,
+    /// then drains every in-flight task. Returns the end state's region bytes.
+    fn random_interleaving(seed: u64) -> Vec<u8> {
+        let mut rng = Rng(seed);
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        step(&mut c, limits("d", 2, 2, Overlap::QUEUE), 2);
+        step(&mut c, Input::SetBudget { slots: 3 }, 3);
+        let mut flying: Vec<(Handle, u64)> = Vec::new();
+        let mut sent: Vec<Input> = Vec::new();
+        let mut next_id = 1u8;
+        let mut now = 10;
+        let feed = |c: &mut Core, i: Input, flying: &mut Vec<(Handle, u64)>, now: i64| {
+            let mut fx = Vec::new();
+            let res = c.handle(i, now, &mut fx);
+            assert!(
+                matches!(
+                    res,
+                    Ok(())
+                        | Err(CoreError::UnknownRun
+                            | CoreError::Overlap(_)
+                            | CoreError::TaskCapacity
+                            | CoreError::RunCapacity)
+                ),
+                "seed {seed}: {res:?}"
+            );
+            flying.extend(dispatched(&fx).iter().map(|d| (d.1, d.2)));
+        };
+        for _ in 0..60 {
+            now += 1;
+            match rng.below(5) {
+                0 => {
+                    feed(&mut c, trig("d", next_id), &mut flying, now);
+                    next_id += 1;
+                }
+                1 | 2 if !flying.is_empty() => {
+                    let (t, a) = flying.swap_remove(rng.below(flying.len()));
+                    let i = if rng.below(3) == 0 {
+                        fail(t, a)
+                    } else {
+                        ok(t, a, 0)
+                    };
+                    sent.push(i.clone());
+                    feed(&mut c, i, &mut flying, now);
+                }
+                3 if next_id > 1 => {
+                    let id = 1 + rng.below(usize::from(next_id - 1)) as u8;
+                    feed(&mut c, cancel(id), &mut flying, now);
+                }
+                4 if !sent.is_empty() => {
+                    let i = sent[rng.below(sent.len())].clone();
+                    let mut fx = Vec::new();
+                    let res = c.handle(i, now, &mut fx);
+                    assert!(matches!(res, Ok(()) | Err(CoreError::StaleTask)));
+                    assert!(fx.is_empty(), "seed {seed}: a duplicate had effects");
+                }
+                _ => {}
+            }
+        }
+        while let Some((t, a)) = flying.pop() {
+            now += 1;
+            feed(&mut c, ok(t, a, 0), &mut flying, now);
+        }
+        assert_eq!(c.in_use, 0, "seed {seed}: leaked dispatch slots");
+        assert!(c.runs.is_empty(), "seed {seed}: a run never finished");
+        c.tables().region_bytes().to_vec()
+    }
+
+    /// Livia 025.5: after any interleaving the budget is whole and every run finished;
+    /// the same seed gives the same bytes (determinism for the failure paths).
+    #[test]
+    fn random_interleavings_leak_nothing() {
+        for seed in 1..=200u64 {
+            let a = random_interleaving(seed * 0x9E37_79B9);
+            assert!(a == random_interleaving(seed * 0x9E37_79B9), "seed {seed}");
+        }
     }
 
     fn one_row_core() -> Core {
@@ -1118,7 +1625,13 @@ mod tests {
             "A waits for rows"
         );
         let fx = done(&mut c, b1, 12);
-        assert_eq!(fx[0], Effect::RunFinished { run_id: [1; 16] });
+        assert_eq!(
+            fx[0],
+            Effect::RunFinished {
+                run_id: [1; 16],
+                outcome: RunOutcome::Succeeded
+            }
+        );
         assert_eq!(started(&fx), [[2; 16]], "B's rows start A's queued run");
     }
 
