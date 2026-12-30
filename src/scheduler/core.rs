@@ -105,6 +105,8 @@ pub enum CoreError {
     RunCapacity,
     #[error("run handle is stale")]
     StaleRun,
+    #[error("a live run already has this run_id")]
+    DuplicateRunId,
 }
 
 /// The scheduler's state. Everything mutable is in the region (`tables`), except this
@@ -112,6 +114,7 @@ pub enum CoreError {
 /// - `plans`: the compiled `Plan` of each live DAG slot, by slot index (rebuilt from the
 ///   stored DAG definitions);
 /// - `by_name`: `dag_id` → pipeline handle (rebuilt);
+/// - `runs`: `run_id` → handle of each live run (rebuilt from `RunRow.run_id`);
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
 /// Anything not listed here must live in the region.
@@ -119,6 +122,7 @@ pub struct Core {
     tables: Tables,
     plans: Vec<Option<Arc<Plan>>>,
     by_name: BTreeMap<String, Handle>,
+    runs: BTreeMap<[u8; 16], Handle>,
     last_now: i64,
     clock_steps_back: u64,
 }
@@ -129,6 +133,7 @@ impl Core {
             tables: Tables::new(caps)?,
             plans: Vec::new(),
             by_name: BTreeMap::new(),
+            runs: BTreeMap::new(),
             last_now: 0,
             clock_steps_back: 0,
         })
@@ -158,10 +163,12 @@ impl Core {
         }
         let now = now_ms.max(self.last_now);
         self.last_now = now;
+        // Every `now as u64` below relies on this: the clamp starts at 0.
+        debug_assert!(now >= 0);
         self.tables.tick_begin(now as u64);
         let result = match input {
             Input::Register(dag) => self.register(dag, effects),
-            Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits),
+            Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits, now, effects),
             Input::Trigger { dag_id, run_id } => self.trigger(&dag_id, run_id, now, effects),
             Input::Finish { run } => self.finish(run, now, effects),
         };
@@ -236,13 +243,45 @@ impl Core {
             .ok_or_else(|| CoreError::UnknownDag(dag_id.to_string()))
     }
 
-    fn set_limits(&mut self, dag_id: &str, l: Limits) -> Result<(), CoreError> {
+    /// Raising `max_active` admits queued runs right away, so a pipeline set to 0 and
+    /// back can't leave its queue stuck.
+    fn set_limits(
+        &mut self,
+        dag_id: &str,
+        l: Limits,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
         let p = self.pipeline(dag_id)?;
         let pipe = self.tables.pipe_mut(p).expect("by_name holds live handles");
         pipe.max_active = l.max_active;
         pipe.max_queued = l.max_queued;
         pipe.overlap = l.overlap;
+        self.admit_from_queue(p, now, effects);
         Ok(())
+    }
+
+    /// Starts queued runs from the FIFO head while the pipeline has room.
+    fn admit_from_queue(&mut self, p: Handle, now: i64, effects: &mut Vec<Effect>) {
+        loop {
+            let pipe = *self.tables.pipe(p).expect("live");
+            if pipe.q_head == NONE_U32 || pipe.active >= pipe.max_active {
+                return;
+            }
+            let h = self
+                .tables
+                .handle_at(Table::Run, pipe.q_head)
+                .expect("queued run is live");
+            let next = self.tables.run(h).expect("live").next;
+            let pipe = self.tables.pipe_mut(p).expect("live");
+            pipe.q_head = next;
+            if next == NONE_U32 {
+                pipe.q_tail = NONE_U32;
+            }
+            pipe.queued -= 1;
+            self.tables.run_mut(h).expect("live").next = NONE_U32;
+            self.start_run(p, h, now, effects);
+        }
     }
 
     /// Admission (design/09 §The loop): start if under `max_active` (or overlap Allow),
@@ -261,6 +300,9 @@ impl Core {
         let queue = !start && pipe.overlap == Overlap::QUEUE && pipe.queued < pipe.max_queued;
         if !start && !queue {
             return Err(CoreError::Overlap(dag_id.to_string()));
+        }
+        if self.runs.contains_key(&run_id) {
+            return Err(CoreError::DuplicateRunId);
         }
         if !self.tables.can_alloc(Table::Run) {
             return Err(CoreError::RunCapacity);
@@ -282,6 +324,7 @@ impl Core {
             .expect("follows the run")
             .scheduled_ms = now as u64;
         self.tables.dag_mut(d).expect("live").refs += 1;
+        self.runs.insert(run_id, run);
         if start {
             self.start_run(p, run, now, effects);
         } else {
@@ -331,25 +374,10 @@ impl Core {
         let d = self.tables.handle_at(Table::Dag, r.dag).expect("live");
         self.tables.dag_mut(d).expect("live").refs -= 1;
         self.tables.free(Table::Run, run).expect("current");
+        self.runs.remove(&r.run_id);
         effects.push(Effect::RunFinished { run_id: r.run_id });
-        let pipe = self.tables.pipe_mut(p).expect("live");
-        pipe.active -= 1;
-        let head = pipe.q_head;
-        if head != NONE_U32 && pipe.active < pipe.max_active {
-            let h = self
-                .tables
-                .handle_at(Table::Run, head)
-                .expect("queued run is live");
-            let next = self.tables.run(h).expect("live").next;
-            let pipe = self.tables.pipe_mut(p).expect("live");
-            pipe.q_head = next;
-            if next == NONE_U32 {
-                pipe.q_tail = NONE_U32;
-            }
-            pipe.queued -= 1;
-            self.tables.run_mut(h).expect("live").next = NONE_U32;
-            self.start_run(p, h, now, effects);
-        }
+        self.tables.pipe_mut(p).expect("live").active -= 1;
+        self.admit_from_queue(p, now, effects);
         Ok(())
     }
 }
@@ -680,6 +708,33 @@ mod tests {
         let r = c.handle(trig("a", 3), 5, &mut Vec::new());
         assert_eq!(r, Err(CoreError::RunCapacity));
         assert!(region_minus_loop_line(&c) == before);
+    }
+
+    #[test]
+    fn raising_max_active_admits_the_queue() {
+        let mut c = core_with(limits("a", 0, 2, Overlap::QUEUE));
+        assert!(started(&step(&mut c, trig("a", 1), 10)).is_empty());
+        assert!(started(&step(&mut c, trig("a", 2), 11)).is_empty());
+        let fx = step(&mut c, limits("a", 2, 2, Overlap::QUEUE), 12);
+        assert_eq!(
+            started(&fx),
+            [[1; 16], [2; 16]],
+            "both start, in FIFO order"
+        );
+        let pipe = *c.tables().pipe(c.pipeline("a").unwrap()).unwrap();
+        assert_eq!((pipe.active, pipe.queued, pipe.q_head), (2, 0, NONE_U32));
+    }
+
+    #[test]
+    fn live_duplicate_run_id_is_rejected_and_writes_nothing() {
+        let mut c = core_with(limits("a", 2, 0, Overlap::QUEUE));
+        let r1 = run_of(&step(&mut c, trig("a", 1), 10));
+        let before = region_minus_loop_line(&c);
+        let r = c.handle(trig("a", 1), 11, &mut Vec::new());
+        assert_eq!(r, Err(CoreError::DuplicateRunId));
+        assert!(region_minus_loop_line(&c) == before);
+        step(&mut c, Input::Finish { run: r1 }, 12);
+        step(&mut c, trig("a", 1), 13); // reusable once the first run is gone
     }
 
     #[test]
