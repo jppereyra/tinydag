@@ -458,6 +458,23 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
         let _ = child.wait().await;
+        clear_group(pgid).await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// Waits until no process is left in group `pgid`, SIGKILLing what remains. It
+/// probes before every signal, so if the group is already gone it sends nothing
+/// (the id may have been reused). Past [`GROUP_EXIT_LIMIT`] it counts an overrun
+/// and keeps waiting.
+async fn clear_group(pgid: i32) {
+    #[cfg(unix)]
+    {
         let limit = Instant::now() + GROUP_EXIT_LIMIT;
         let mut overrun = false;
         loop {
@@ -480,11 +497,7 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = pgid;
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-    }
+    let _ = pgid;
 }
 
 /// An operator process that is sent SIGTERM if its dispatch is dropped while
@@ -549,7 +562,9 @@ async fn supervise(
 ) -> Result<TaskOutcome, ExecutorError> {
     let binary = binary.as_str();
     let payload = &payload;
-    {
+    // Set once the operator is spawned; its group is cleared after every terminal.
+    let mut group: Option<i32> = None;
+    let result: Result<TaskOutcome, ExecutorError> = async {
         use crate::control_server::ControlEvent;
 
         let stdin_json =
@@ -576,6 +591,7 @@ async fn supervise(
 
         // The operator leads its own group; cancel and timeouts kill all of it.
         let pgid = child.id().expect("just spawned") as i32;
+        group = Some(pgid);
         // Forward stderr through a pipe: a background group writing to a terminal
         // could be stopped by SIGTTOU.
         if let Some(mut err) = child.stderr.take() {
@@ -712,6 +728,13 @@ async fn supervise(
             }
         }
     }
+    .await;
+    // Whatever the outcome, nothing from the attempt may outlive its terminal: a
+    // task can exit normally and leave a background process in the group.
+    if let Some(pgid) = group {
+        clear_group(pgid).await;
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +999,33 @@ mod tests {
         assert!(
             !process_alive(pid),
             "grandchild {pid} outlived the terminal"
+        );
+    }
+
+    /// Livia 053: a task that exits on its own (here with a failure) must not leave a
+    /// background process behind either, or a retry would run next to it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn normal_exit_clears_the_group_too() {
+        use crate::testing::process_alive;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("sleep.pid");
+        let cmd = format!("sleep 600 & echo $! > {}; exit 1", pidfile.display());
+        let ex = bash_executor().await;
+        let result = ex.dispatch(bash_payload("leaver", &cmd, Some(30))).await;
+        assert!(
+            matches!(result, Err(ExecutorError::TaskFailed { .. })),
+            "unexpected result: {result:?}"
+        );
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !process_alive(pid),
+            "background {pid} outlived the terminal"
         );
     }
 
