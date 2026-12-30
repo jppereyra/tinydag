@@ -509,7 +509,7 @@ mod tests {
             (Input::Register(dag("b")), 20),
             (Input::Register(dag("a")), 15),
             (Input::Register(dag("c")), 30),
-            (limits("a", 1, 2, Overlap::QUEUE), 31),
+            (limits("a", 1, 1, Overlap::QUEUE), 31),
             (trig("a", 1), 32),
             (trig("a", 2), 33),
             (trig("a", 3), 34),
