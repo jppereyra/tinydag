@@ -1192,6 +1192,7 @@ mod tests {
                 }
                 check_block_invariants(&t, &live);
             }
+            assert!(retired_rows > 0, "seed {seed} never retired a block");
         }
     }
 
