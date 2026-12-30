@@ -293,6 +293,22 @@ mod tests {
         assert_eq!(hash_with(&|n| n.timeout_secs = None), base);
     }
 
+    /// Retry and timeout are hashed inside each node's own section, so moving a policy
+    /// from one node to another is a different version.
+    #[test]
+    fn version_hash_tracks_which_node_has_the_policy() {
+        let two = |retry_on_a: bool| {
+            let mut dag = DagDef::new("train");
+            let (mut a, mut b) = (stub_node("a"), stub_node("b"));
+            let n = if retry_on_a { &mut a } else { &mut b };
+            n.retry.max_attempts = 3;
+            n.timeout_secs = Some(30);
+            dag.nodes.extend([a, b]);
+            dag.compute_version_hash()
+        };
+        assert_ne!(two(true), two(false));
+    }
+
     #[test]
     fn version_hash_changes_when_node_added() {
         let mut dag = DagDef::new("train");
