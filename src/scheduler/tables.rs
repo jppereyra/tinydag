@@ -258,6 +258,13 @@ impl Tables {
         Ok(Handle { idx, generation })
     }
 
+    /// True if `alloc(t)` would succeed. Lets callers check every table they need before
+    /// writing anything, so a capacity error leaves the region untouched.
+    pub fn can_alloc(&self, t: Table) -> bool {
+        let a = self.hdr().alloc[t as usize];
+        a.free_head != NONE_U32 || a.hwm < self.hdr().tables[t as usize].cap
+    }
+
     /// Frees a live handle and bumps the slot's generation so the handle goes stale.
     /// Freeing a run also frees its task block.
     pub fn free(&mut self, t: Table, h: Handle) -> Result<(), AllocError> {
@@ -414,7 +421,7 @@ impl Tables {
 
     /// The whole region, chunk 0 included.
     #[cfg(test)]
-    fn region_bytes(&self) -> &[u8] {
+    pub(crate) fn region_bytes(&self) -> &[u8] {
         &self.map
     }
 

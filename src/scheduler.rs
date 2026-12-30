@@ -5,6 +5,8 @@
 
 pub mod alloc;
 pub mod blocks;
+pub mod clock;
+pub mod core;
 pub mod region;
 pub mod tables;
 
