@@ -126,12 +126,13 @@ impl Core {
         let class = match class_of(n_nodes) {
             Ok(c) => c as u8,
             Err(BlockError::Empty) => return Err(CoreError::EmptyDag(dag_id)),
-            Err(_) => {
+            Err(BlockError::TooBig { .. }) => {
                 return Err(CoreError::TooManyNodes {
                     dag_id,
                     nodes: n_nodes,
                 });
             }
+            Err(e) => unreachable!("class_of only fails with Empty or TooBig: {e}"),
         };
         if !self.tables.can_alloc(Table::Pipe) || !self.tables.can_alloc(Table::Dag) {
             return Err(CoreError::Capacity);
