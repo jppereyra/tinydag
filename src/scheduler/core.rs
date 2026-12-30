@@ -133,8 +133,8 @@ pub enum Effect {
         run_id: [u8; 16],
         outcome: RunOutcome,
     },
-    /// Stop attempt `attempt` of node `node`. After `Stop` its terminal report still
-    /// comes back; after `TimedOut` the attempt is already written off.
+    /// Stop attempt `attempt` of node `node`. Either way its terminal report still
+    /// comes back, and only then is its dispatch slot released.
     Cancel {
         run_id: [u8; 16],
         node: u16,
@@ -566,7 +566,7 @@ impl Core {
             let r = *self.tables.run(run).expect("live");
             let run_id = r.run_id;
             let (_, _, timeout) = self.policy(r.dag, node);
-            let deadline = timeout.map_or(0, |s| now + s);
+            let deadline = timeout.map_or(0, |s| now + s.max(1));
             self.tables.task_mut(t).expect("live").deadline_ms = deadline as u64;
             if deadline != 0 {
                 self.arm(TimerKind::Deadline, t, attempt, deadline);
@@ -597,6 +597,11 @@ impl Core {
         };
         if row.state == TaskState::CANCELLING {
             return self.task_cancelled(t, now, effects);
+        }
+        if row.state == TaskState::TIMING_OUT {
+            // The deadline came first: a late success still counts as timed out.
+            self.in_use -= 1;
+            return self.attempt_failed(t, error_code::TIMED_OUT, now, effects);
         }
         let run = self
             .tables
@@ -638,7 +643,10 @@ impl Core {
             return Err(CoreError::StaleTask);
         }
         match row.state {
-            TaskState::DISPATCHED | TaskState::RUNNING | TaskState::CANCELLING => Ok(Some(row)),
+            TaskState::DISPATCHED
+            | TaskState::RUNNING
+            | TaskState::CANCELLING
+            | TaskState::TIMING_OUT => Ok(Some(row)),
             // RetryWait/Ready/Pending with this attempt: it already failed (or timed out)
             // and a retry is coming, so a late report for it is a duplicate too.
             TaskState::DONE | TaskState::FAILED | TaskState::CANCELLED => Ok(None),
@@ -668,6 +676,11 @@ impl Core {
             return self.task_cancelled(t, now, effects);
         }
         self.in_use -= 1;
+        let error = if row.state == TaskState::TIMING_OUT {
+            error_code::TIMED_OUT // the deadline came first
+        } else {
+            error
+        };
         self.attempt_failed(t, error, now, effects)
     }
 
@@ -760,6 +773,8 @@ impl Core {
                         reason: CancelReason::Stop,
                     });
                 }
+                // Already asked to stop (TimedOut): now it just drains with the run.
+                TaskState::TIMING_OUT => row.state = TaskState::CANCELLING,
                 _ => {}
             }
         }
@@ -810,7 +825,8 @@ impl Core {
     }
 
     /// A node's `(max_attempts, delay_ms, timeout_ms)`. `max_attempts` counts the
-    /// first attempt, and 0 is treated as 1.
+    /// first attempt; 0 is treated as 1, and more than 256 as 256 (`retries_used` is
+    /// a `u8`). A timeout of 0 is armed as 1 ms, since `deadline_ms == 0` means none.
     fn policy(&self, dag: u32, node: u16) -> (u32, i64, Option<i64>) {
         let plan = self.plans[dag as usize]
             .as_ref()
@@ -818,7 +834,7 @@ impl Core {
         let n = plan.node(u32::from(node));
         let ms = |s: u64| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX / 2);
         (
-            n.retry.max_attempts.max(1),
+            n.retry.max_attempts.clamp(1, 256),
             ms(n.retry.delay_secs),
             n.timeout_secs.map(ms),
         )
@@ -866,9 +882,9 @@ impl Core {
                     attempt: row.attempt,
                     reason: CancelReason::TimedOut,
                 });
-                self.in_use -= 1;
-                self.attempt_failed(t, error_code::TIMED_OUT, now, effects)
-                    .expect("a dispatched task's run is running");
+                // Like Stop, Cancel is only a request: the attempt keeps its slot
+                // until it reports, so a hung task never gets a live twin.
+                self.tables.task_mut(t).expect("live").state = TaskState::TIMING_OUT;
             }
             _ => {}
         }
@@ -1784,27 +1800,54 @@ mod tests {
         assert_eq!(c.in_use, 0);
     }
 
+    /// Livia 037: Cancel{TimedOut} is only a request. The attempt keeps its slot, and
+    /// no retry starts until it reports, so a hung task never gets a live twin.
     #[test]
-    fn deadline_times_out_and_retries() {
+    fn deadline_keeps_the_slot_until_the_attempt_reports() {
         let mut c = retry_core(2, 0, Some(1));
         let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
         assert!(step(&mut c, Input::Tick, 1009).is_empty());
         let fx = step(&mut c, Input::Tick, 1010);
         assert_eq!(timed_out(&fx), [d.2]);
-        let again = dispatched(&fx);
-        assert_eq!(again.len(), 1);
-        assert_eq!(c.tables().task(d.1).unwrap().error, error_code::TIMED_OUT);
-        let mut fx = Vec::new();
-        assert_eq!(
-            c.handle(ok(d.1, d.2, 0), 1011, &mut fx),
-            Err(CoreError::StaleTask),
-            "the timed-out attempt is written off"
+        assert!(
+            dispatched(&fx).is_empty(),
+            "no twin while the old one may run"
         );
-        // The second attempt also times out: no attempts left, the run fails.
-        let fx = step(&mut c, Input::Tick, 2010);
-        assert_eq!(timed_out(&fx), [again[0].2]);
+        assert_eq!(c.in_use, 1);
+        assert_eq!(c.tables().task(d.1).unwrap().state, TaskState::TIMING_OUT);
+        // The late report (even a success) counts as timed out, then the retry starts.
+        let again = dispatched(&step(&mut c, ok(d.1, d.2, 0), 1500));
+        assert_eq!(again.len(), 1);
+        assert_eq!(c.in_use, 1, "one slot, one live attempt");
+        assert_eq!(c.tables().task(d.1).unwrap().error, error_code::TIMED_OUT);
+        assert!(
+            c.output([1; 16], 0).is_none(),
+            "the late output is not kept"
+        );
+        // The second attempt times out too and reports a failure: no attempts left.
+        assert_eq!(timed_out(&step(&mut c, Input::Tick, 2500)), [again[0].2]);
+        let fx = step(&mut c, fail(d.1, again[0].2), 2501);
         assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
         assert_eq!(c.in_use, 0);
+    }
+
+    #[test]
+    fn cancel_drains_a_timing_out_task_without_a_second_cancel() {
+        let mut c = retry_core(2, 0, Some(1));
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        step(&mut c, Input::Tick, 1010);
+        let fx = step(&mut c, cancel(1), 1011);
+        assert!(cancels(&fx).is_empty(), "it was already asked to stop");
+        let fx = step(&mut c, fail(d.1, d.2), 1012);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Cancelled)]);
+        assert_eq!(c.in_use, 0);
+    }
+
+    #[test]
+    fn zero_timeout_still_times_out() {
+        let mut c = retry_core(1, 0, Some(0));
+        let d = dispatched(&step(&mut c, trig("r", 1), 0))[0];
+        assert_eq!(timed_out(&step(&mut c, Input::Tick, 1)), [d.2]);
     }
 
     /// Livia 034: a Deadline entry must not fire during RetryWait, even when its
@@ -1830,7 +1873,11 @@ mod tests {
         c.arm(TimerKind::Retry, d.1, d.2, 1010);
         let fx = step(&mut c, Input::Tick, 1010);
         assert_eq!(timed_out(&fx), [d.2], "only the Deadline counts");
-        assert_eq!(dispatched(&fx).len(), 1, "one retry, not two");
+        assert!(
+            dispatched(&fx).is_empty(),
+            "the Retry hint did not make it Ready"
+        );
+        assert_eq!(dispatched(&step(&mut c, fail(d.1, d.2), 1011)).len(), 1);
     }
 
     #[test]

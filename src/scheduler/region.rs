@@ -71,7 +71,7 @@ u8_enum!(
 );
 u8_enum!(
     /// Task state.
-    TaskState { PENDING = 0, READY = 1, DISPATCHED = 2, RUNNING = 3, DONE = 4, FAILED = 5, UNKNOWN = 6, SKIPPED = 7, CANCELLING = 8, CANCELLED = 9, RETRY_WAIT = 10 }
+    TaskState { PENDING = 0, READY = 1, DISPATCHED = 2, RUNNING = 3, DONE = 4, FAILED = 5, UNKNOWN = 6, SKIPPED = 7, CANCELLING = 8, CANCELLED = 9, RETRY_WAIT = 10, TIMING_OUT = 11 }
 );
 
 /// Task row flag bits.
