@@ -199,6 +199,13 @@ pub enum CoreError {
     TaskCapacity,
     #[error("task handle or attempt is stale")]
     StaleTask,
+    /// Two predecessors produced the same output name that the node declares as an
+    /// input, so its inputs are ambiguous.
+    #[error("node '{node_id}': input '{output_name}' is produced by more than one upstream node")]
+    DuplicateOutput {
+        node_id: String,
+        output_name: String,
+    },
     /// `Cancel` for a run_id that is not queued or running.
     #[error("no queued or running run with this run_id")]
     UnknownRun,
@@ -924,6 +931,70 @@ impl Core {
             pm.q_tail = prev;
         }
         pm.queued -= 1;
+    }
+
+    /// What the executor needs for the current attempt of a dispatched task: the run
+    /// context and the node's declared inputs, taken from its predecessors'
+    /// outputs (same rules as `runner::run`: undeclared outputs are not forwarded,
+    /// and a declared name produced twice is `DuplicateOutput`). Read-only.
+    pub fn payload(&self, t: Handle) -> Result<crate::executor::DispatchPayload, CoreError> {
+        let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
+        let run = self
+            .tables
+            .handle_at(Table::Run, row.run)
+            .ok_or(CoreError::StaleTask)?;
+        let r = *self.tables.run(run).ok_or(CoreError::StaleTask)?;
+        let plan = self.plans[r.dag as usize]
+            .as_ref()
+            .expect("live dag has a plan");
+        let dag = plan.dag();
+        let node = plan.node(u32::from(row.node));
+        let mut inputs = std::collections::HashMap::new();
+        for &pred in plan.predecessors(u32::from(row.node)) {
+            let Some(out) = self.outputs.get(r.run_id, pred as u16) else {
+                continue;
+            };
+            let Some(out) = out.as_object() else {
+                continue;
+            };
+            for (name, value) in out {
+                if !node.inputs.iter().any(|s| s == name) {
+                    continue;
+                }
+                if inputs.insert(name.clone(), value.clone()).is_some() {
+                    return Err(CoreError::DuplicateOutput {
+                        node_id: node.id.clone(),
+                        output_name: name.clone(),
+                    });
+                }
+            }
+        }
+        let ctx = crate::executor::RunContext {
+            run_id: r.run_id.iter().map(|b| format!("{b:02x}")).collect(),
+            dag_id: dag.dag_id.clone(),
+            pipeline_id: dag.pipeline_id.clone(),
+            dag_version: dag.version_hash.clone(),
+            team: dag.team.clone(),
+            user: dag.user.clone(),
+            trigger_type: crate::runner::trigger_type_str(&dag.trigger).to_string(),
+        };
+        Ok(crate::executor::DispatchPayload::from_node(
+            node,
+            ctx,
+            inputs,
+            dag.params.clone(),
+        ))
+    }
+
+    /// The earliest armed timer, for the driver's sleep (may be stale: an early
+    /// wake that fires nothing is expected).
+    pub fn next_due(&self) -> Option<i64> {
+        self.timers.next_due()
+    }
+
+    /// Dispatch slots held right now (attempts dispatched and not yet terminal).
+    pub fn in_use(&self) -> u32 {
+        self.in_use
     }
 
     /// Output of `node` in a live run (outputs are dropped when the run is freed).
@@ -1919,6 +1990,74 @@ mod tests {
             (t.state, t.error),
             (TaskState::CANCELLED, error_code::EXITED_NO_REPORT)
         );
+    }
+
+    fn succeed_with(t: Handle, attempt: u64, outputs: serde_json::Value) -> Input {
+        Input::TaskSucceeded {
+            task: t,
+            attempt,
+            outputs,
+        }
+    }
+
+    /// A diamond where n1 declares input "x" and n3 declares input "y".
+    fn wired_diamond() -> Arc<DagDef> {
+        let mut d = (*diamond("w")).clone();
+        d.nodes[1].inputs = vec!["x".into()];
+        d.nodes[3].inputs = vec!["y".into()];
+        d.version_hash = d.compute_version_hash();
+        Arc::new(d)
+    }
+
+    #[test]
+    fn payload_forwards_only_declared_inputs() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(wired_diamond()), 1);
+        let root = dispatched(&step(&mut c, trig("w", 7), 10))[0];
+        let p = c.payload(root.1).unwrap();
+        assert_eq!(p.node_id, "n0");
+        assert!(p.inputs.is_empty());
+        assert_eq!(p.ctx.run_id, "07".repeat(16));
+        assert_eq!(p.ctx.dag_id, "w");
+        let mid = dispatched(&step(
+            &mut c,
+            succeed_with(root.1, root.2, serde_json::json!({ "x": 1, "z": 2 })),
+            11,
+        ));
+        let p1 = c.payload(mid[0].1).unwrap();
+        assert_eq!(p1.inputs.len(), 1, "z is not declared");
+        assert_eq!(p1.inputs["x"], serde_json::json!(1));
+        assert!(
+            c.payload(mid[1].1).unwrap().inputs.is_empty(),
+            "n2 declares none"
+        );
+    }
+
+    #[test]
+    fn payload_rejects_a_declared_input_produced_twice() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(wired_diamond()), 1);
+        let root = dispatched(&step(&mut c, trig("w", 7), 10))[0];
+        let mid = dispatched(&step(&mut c, ok(root.1, root.2, 0), 11));
+        step(
+            &mut c,
+            succeed_with(mid[0].1, mid[0].2, serde_json::json!({ "y": 1 })),
+            12,
+        );
+        let sink = dispatched(&step(
+            &mut c,
+            succeed_with(mid[1].1, mid[1].2, serde_json::json!({ "y": 2 })),
+            13,
+        ))[0];
+        assert_eq!(
+            c.payload(sink.1).unwrap_err(),
+            CoreError::DuplicateOutput {
+                node_id: "n3".into(),
+                output_name: "y".into(),
+            }
+        );
+        assert_eq!(c.in_use(), 1);
+        assert_eq!(c.next_due(), None);
     }
 
     fn one_row_core() -> Core {
