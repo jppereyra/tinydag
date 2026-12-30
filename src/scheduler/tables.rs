@@ -270,6 +270,16 @@ impl Tables {
         self.is_current(t, h).then_some(h)
     }
 
+    /// True if `start_tasks` could get a block for `nodes` tasks right now.
+    pub fn can_start_tasks(&self, nodes: usize) -> bool {
+        let Ok(class) = class_of(nodes) else {
+            return false;
+        };
+        let a = self.hdr().alloc[Table::Task as usize];
+        let cap = self.hdr().tables[Table::Task as usize].cap;
+        self.hdr().blocks.class_head[class] != NONE_U32 || cap - a.hwm >= class_rows(class)
+    }
+
     /// True if `alloc(t)` would succeed. Lets callers check every table they need before
     /// writing anything, so a capacity error leaves the region untouched.
     pub fn can_alloc(&self, t: Table) -> bool {

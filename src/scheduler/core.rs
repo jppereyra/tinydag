@@ -12,7 +12,7 @@
 //!   `LoopLine.seq` and `LoopLine.now_ms`, which every tick writes.
 //! - **Time never goes back:** a `now_ms` below the last one is clamped to it and counted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 
@@ -20,7 +20,9 @@ use crate::dag::DagDef;
 use crate::plan::Plan;
 
 use super::blocks::{BlockError, class_of};
-use super::region::{Lifecycle, NONE_U32, Overlap, RunState, Trigger as RowTrigger};
+use super::region::{
+    Lifecycle, NONE_U32, Overlap, RunState, TaskState, Trigger as RowTrigger, task_flags,
+};
 use super::tables::{Caps, Handle, Table, Tables};
 
 /// One thing that happened to the scheduler.
@@ -38,10 +40,21 @@ pub enum Input {
         dag_id: String,
         run_id: [u8; 16],
     },
-    /// The run is over: release its slot and admit the next queued run. (Slice 3 calls
-    /// this itself when the last task finishes.)
+    /// Ends a running run now: release its slot and admit the next queued run. Runs
+    /// also finish by themselves when their last task succeeds. (Cancelling dispatched
+    /// tasks arrives with slice 4.)
     Finish {
         run: Handle,
+    },
+    /// How many tasks may be dispatched at once (default: unlimited).
+    SetBudget {
+        slots: u32,
+    },
+    /// The current attempt of a dispatched task succeeded.
+    TaskSucceeded {
+        task: Handle,
+        attempt: u64,
+        outputs: serde_json::Value,
     },
 }
 
@@ -83,6 +96,35 @@ pub enum Effect {
     RunFinished {
         run_id: [u8; 16],
     },
+    /// Start attempt `attempt` of node `node` of the run.
+    Dispatch {
+        run_id: [u8; 16],
+        node: u16,
+        task: Handle,
+        attempt: u64,
+    },
+}
+
+/// Task outputs, in memory until Phase 7 writes them to disk. Keyed by `(run_id, node)`
+/// with the disk store's API in mind: callers never hold a borrow into the map.
+#[derive(Debug, Default)]
+pub struct Outputs {
+    map: BTreeMap<([u8; 16], u16), serde_json::Value>,
+}
+
+impl Outputs {
+    pub fn put(&mut self, run_id: [u8; 16], node: u16, v: serde_json::Value) {
+        self.map.insert((run_id, node), v);
+    }
+
+    pub fn get(&self, run_id: [u8; 16], node: u16) -> Option<serde_json::Value> {
+        self.map.get(&(run_id, node)).cloned()
+    }
+
+    /// Drops every output of a run (when the run is freed).
+    pub fn remove_run(&mut self, run_id: [u8; 16]) {
+        self.map.retain(|(r, _), _| *r != run_id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -107,6 +149,10 @@ pub enum CoreError {
     StaleRun,
     #[error("a live run already has this run_id")]
     DuplicateRunId,
+    #[error("no room in the task table for this run")]
+    TaskCapacity,
+    #[error("task handle or attempt is stale")]
+    StaleTask,
 }
 
 /// The scheduler's state. Everything mutable is in the region (`tables`), except this
@@ -115,6 +161,10 @@ pub enum CoreError {
 ///   stored DAG definitions);
 /// - `by_name`: `dag_id` → pipeline handle (rebuilt);
 /// - `runs`: `run_id` → handle of each live run (rebuilt from `RunRow.run_id`);
+/// - `ring`: the ready ring of tasks to dispatch (loop memory, rebuilt from Ready rows;
+///   `task_flags::IN_RING` in the row keeps it free of duplicates);
+/// - `outputs`: task outputs (Phase 7 writes them to disk);
+/// - `budget` / `in_use`: dispatch slots (in_use rebuilt from Dispatched rows);
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
 /// Anything not listed here must live in the region.
@@ -123,6 +173,10 @@ pub struct Core {
     plans: Vec<Option<Arc<Plan>>>,
     by_name: BTreeMap<String, Handle>,
     runs: BTreeMap<[u8; 16], Handle>,
+    ring: VecDeque<Handle>,
+    outputs: Outputs,
+    budget: u32,
+    in_use: u32,
     last_now: i64,
     clock_steps_back: u64,
 }
@@ -134,6 +188,10 @@ impl Core {
             plans: Vec::new(),
             by_name: BTreeMap::new(),
             runs: BTreeMap::new(),
+            ring: VecDeque::new(),
+            outputs: Outputs::default(),
+            budget: u32::MAX,
+            in_use: 0,
             last_now: 0,
             clock_steps_back: 0,
         })
@@ -171,7 +229,18 @@ impl Core {
             Input::SetLimits { dag_id, limits } => self.set_limits(&dag_id, limits, now, effects),
             Input::Trigger { dag_id, run_id } => self.trigger(&dag_id, run_id, now, effects),
             Input::Finish { run } => self.finish(run, now, effects),
+            Input::SetBudget { slots } => {
+                self.budget = slots;
+                Ok(())
+            }
+            Input::TaskSucceeded {
+                task,
+                attempt,
+                outputs,
+            } => self.task_succeeded(task, attempt, outputs, now, effects),
         };
+        // The pump runs inside the tick, after the input, on every path.
+        self.pump(now, effects);
         self.tables.tick_end();
         result
     }
@@ -268,6 +337,9 @@ impl Core {
             if pipe.q_head == NONE_U32 || pipe.active >= pipe.max_active {
                 return;
             }
+            if !self.tables.can_start_tasks(self.n_nodes(pipe.dag)) {
+                return; // stays queued until task rows free up
+            }
             let h = self
                 .tables
                 .handle_at(Table::Run, pipe.q_head)
@@ -296,10 +368,16 @@ impl Core {
     ) -> Result<(), CoreError> {
         let p = self.pipeline(dag_id)?;
         let pipe = *self.tables.pipe(p).expect("by_name holds live handles");
-        let start = pipe.active < pipe.max_active || pipe.overlap == Overlap::ALLOW;
+        let room = pipe.active < pipe.max_active || pipe.overlap == Overlap::ALLOW;
+        let fits = self.tables.can_start_tasks(self.n_nodes(pipe.dag));
+        let start = room && fits;
         let queue = !start && pipe.overlap == Overlap::QUEUE && pipe.queued < pipe.max_queued;
         if !start && !queue {
-            return Err(CoreError::Overlap(dag_id.to_string()));
+            return Err(if room {
+                CoreError::TaskCapacity
+            } else {
+                CoreError::Overlap(dag_id.to_string())
+            });
         }
         if self.runs.contains_key(&run_id) {
             return Err(CoreError::DuplicateRunId);
@@ -352,8 +430,136 @@ impl Core {
         r.state = RunState::RUNNING;
         r.started_ms = now as u64;
         let run_id = r.run_id;
+        let dag = r.dag;
         self.tables.pipe_mut(p).expect("live").active += 1;
         effects.push(Effect::RunStarted { run_id, run });
+        let plan = self.plans[dag as usize]
+            .clone()
+            .expect("live dag has a plan");
+        let n = plan.dag().nodes.len();
+        self.tables
+            .start_tasks(run, n)
+            .expect("admission checked task space");
+        self.tables.run_mut(run).expect("live").remaining = n as u16;
+        for (i, &deps) in plan.in_degree().iter().enumerate() {
+            let t = self
+                .tables
+                .task_handle(run, i as u16)
+                .expect("just started");
+            let row = self.tables.task_mut(t).expect("live");
+            row.deps_left = deps as u16;
+            row.state = TaskState::PENDING;
+        }
+        for &root in plan.roots() {
+            let t = self
+                .tables
+                .task_handle(run, root as u16)
+                .expect("just started");
+            self.make_ready(t);
+        }
+    }
+
+    fn n_nodes(&self, dag_idx: u32) -> usize {
+        let d = self
+            .tables
+            .handle_at(Table::Dag, dag_idx)
+            .expect("live dag");
+        self.tables.dag(d).expect("live").n_nodes as usize
+    }
+
+    /// Pending → Ready, onto the ring unless it is already there.
+    fn make_ready(&mut self, t: Handle) {
+        let row = self.tables.task_mut(t).expect("live");
+        row.state = TaskState::READY;
+        if row.flags & task_flags::IN_RING == 0 {
+            row.flags |= task_flags::IN_RING;
+            self.ring.push_back(t);
+        }
+    }
+
+    /// Dispatches Ready tasks from the ring while dispatch slots are free. Stale entries
+    /// (freed rows, or rows no longer Ready) are dropped.
+    fn pump(&mut self, now: i64, effects: &mut Vec<Effect>) {
+        while self.in_use < self.budget {
+            let Some(t) = self.ring.pop_front() else {
+                return;
+            };
+            let Some(row) = self.tables.task_mut(t) else {
+                continue; // the run went away
+            };
+            row.flags &= !task_flags::IN_RING;
+            if row.state != TaskState::READY {
+                continue;
+            }
+            row.state = TaskState::DISPATCHED;
+            row.attempt += 1;
+            row.dispatched_ms = now as u64;
+            let (attempt, node, run_idx) = (row.attempt, row.node, row.run);
+            let run = self
+                .tables
+                .handle_at(Table::Run, run_idx)
+                .expect("task's run is live");
+            let run_id = self.tables.run(run).expect("live").run_id;
+            self.in_use += 1;
+            effects.push(Effect::Dispatch {
+                run_id,
+                node,
+                task: t,
+                attempt,
+            });
+        }
+    }
+
+    /// First success of the current attempt: store outputs, release the slot, wake
+    /// successors whose last dependency this was, and finish the run after its last
+    /// task. Checks run before any write.
+    fn task_succeeded(
+        &mut self,
+        t: Handle,
+        attempt: u64,
+        outputs: serde_json::Value,
+        now: i64,
+        effects: &mut Vec<Effect>,
+    ) -> Result<(), CoreError> {
+        let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
+        if row.attempt != attempt
+            || !matches!(row.state, TaskState::DISPATCHED | TaskState::RUNNING)
+        {
+            return Err(CoreError::StaleTask); // duplicates and superseded: slice 4
+        }
+        let run = self
+            .tables
+            .handle_at(Table::Run, row.run)
+            .expect("task's run is live");
+        let r = *self.tables.run(run).expect("live");
+        self.tables.task_mut(t).expect("live").state = TaskState::DONE;
+        self.in_use -= 1;
+        self.outputs.put(r.run_id, row.node, outputs);
+        let plan = self.plans[r.dag as usize]
+            .clone()
+            .expect("live dag has a plan");
+        for &succ in plan.successors(u32::from(row.node)) {
+            let s = self
+                .tables
+                .task_handle(run, succ as u16)
+                .expect("same block");
+            let srow = self.tables.task_mut(s).expect("live");
+            srow.deps_left -= 1;
+            if srow.deps_left == 0 && srow.state == TaskState::PENDING {
+                self.make_ready(s);
+            }
+        }
+        let rr = self.tables.run_mut(run).expect("live");
+        rr.remaining -= 1;
+        if rr.remaining == 0 {
+            self.finish(run, now, effects)?;
+        }
+        Ok(())
+    }
+
+    /// Output of `node` in a live run (outputs are dropped when the run is freed).
+    pub fn output(&self, run_id: [u8; 16], node: u16) -> Option<serde_json::Value> {
+        self.outputs.get(run_id, node)
     }
 
     /// Frees the run, releases its pipeline slot, then admits the queue head (O(1)).
@@ -375,6 +581,7 @@ impl Core {
         self.tables.dag_mut(d).expect("live").refs -= 1;
         self.tables.free(Table::Run, run).expect("current");
         self.runs.remove(&r.run_id);
+        self.outputs.remove_run(r.run_id);
         effects.push(Effect::RunFinished { run_id: r.run_id });
         self.tables.pipe_mut(p).expect("live").active -= 1;
         self.admit_from_queue(p, now, effects);
@@ -543,6 +750,7 @@ mod tests {
             (trig("a", 3), 34),
             (trig("a", 4), 35),
             (trig("zz", 5), 36),
+            (Input::SetBudget { slots: 1 }, 37),
         ];
         let run = || {
             let mut c = Core::new(caps(2)).unwrap();
@@ -613,10 +821,13 @@ mod tests {
     }
 
     fn run_of(fx: &[Effect]) -> Handle {
-        match fx.last() {
-            Some(Effect::RunStarted { run, .. } | Effect::RunQueued { run, .. }) => *run,
-            other => panic!("no run in {other:?}"),
-        }
+        fx.iter()
+            .rev()
+            .find_map(|e| match e {
+                Effect::RunStarted { run, .. } | Effect::RunQueued { run, .. } => Some(*run),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no run in {fx:?}"))
     }
 
     #[test]
@@ -624,7 +835,7 @@ mod tests {
         let mut c = core_with(limits("a", 1, 1, Overlap::QUEUE));
         assert!(matches!(
             step(&mut c, trig("a", 1), 10)[..],
-            [Effect::RunStarted { .. }]
+            [Effect::RunStarted { .. }, Effect::Dispatch { .. }]
         ));
         assert!(matches!(
             step(&mut c, trig("a", 2), 11)[..],
@@ -696,7 +907,7 @@ mod tests {
             pipe: 2,
             dag: 2,
             run: 1,
-            task: 1,
+            task: 2,
         })
         .unwrap();
         step(&mut c, Input::Register(dag("a")), 1);
@@ -750,6 +961,132 @@ mod tests {
         assert_eq!(c.tables().dag(d).unwrap().refs, 3, "pipeline + two runs");
         step(&mut c, Input::Finish { run: r1 }, 12);
         assert_eq!(c.tables().dag(d).unwrap().refs, 2);
+    }
+
+    /// n0 -> {n1, n2} -> n3.
+    fn diamond(id: &str) -> Arc<DagDef> {
+        let mut d = (*dag_n(id, 4)).clone();
+        for (f, t) in [(0, 1), (0, 2), (1, 3), (2, 3)] {
+            d.edges.push(crate::dag::Edge {
+                from: format!("n{f}"),
+                to: format!("n{t}"),
+            });
+        }
+        d.version_hash = d.compute_version_hash();
+        Arc::new(d)
+    }
+
+    fn dispatched(fx: &[Effect]) -> Vec<(u16, Handle, u64)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Dispatch {
+                    node,
+                    task,
+                    attempt,
+                    ..
+                } => Some((*node, *task, *attempt)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ok(t: Handle, attempt: u64, v: i64) -> Input {
+        Input::TaskSucceeded {
+            task: t,
+            attempt,
+            outputs: serde_json::json!({ "v": v }),
+        }
+    }
+
+    #[test]
+    fn diamond_runs_to_completion() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        let fx = step(&mut c, trig("d", 9), 10);
+        let d0 = dispatched(&fx);
+        assert_eq!(
+            d0.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [0],
+            "only the root"
+        );
+        assert_eq!(d0[0].2, 1, "first attempt");
+        let fx = step(&mut c, ok(d0[0].1, 1, 0), 11);
+        assert_eq!(c.output([9; 16], 0), Some(serde_json::json!({ "v": 0 })));
+        let d12 = dispatched(&fx);
+        assert_eq!(d12.iter().map(|x| x.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(
+            dispatched(&step(&mut c, ok(d12[0].1, 1, 1), 12)).is_empty(),
+            "n3 waits"
+        );
+        let d3 = dispatched(&step(&mut c, ok(d12[1].1, 1, 2), 13));
+        assert_eq!(d3.iter().map(|x| x.0).collect::<Vec<_>>(), [3]);
+        let fx = step(&mut c, ok(d3[0].1, 1, 3), 14);
+        assert_eq!(fx, [Effect::RunFinished { run_id: [9; 16] }]);
+        assert_eq!(c.output([9; 16], 0), None, "outputs go with the run");
+        assert_eq!(
+            c.tables().hdr().alloc[Table::Task as usize].live,
+            0,
+            "block freed"
+        );
+    }
+
+    #[test]
+    fn budget_limits_dispatch() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        step(&mut c, Input::SetBudget { slots: 1 }, 2);
+        let r = dispatched(&step(&mut c, trig("d", 9), 10));
+        let n1 = dispatched(&step(&mut c, ok(r[0].1, 1, 0), 11));
+        assert_eq!(n1.iter().map(|x| x.0).collect::<Vec<_>>(), [1], "one slot");
+        let n2 = dispatched(&step(&mut c, ok(n1[0].1, 1, 1), 12));
+        assert_eq!(
+            n2.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [2],
+            "then the next"
+        );
+    }
+
+    #[test]
+    fn stale_success_is_rejected_and_writes_nothing() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        let r = dispatched(&step(&mut c, trig("d", 9), 10));
+        let t = r[0].1;
+        let wrong = c.handle(ok(t, 2, 0), 11, &mut Vec::new());
+        assert_eq!(wrong, Err(CoreError::StaleTask), "wrong attempt");
+        step(&mut c, ok(t, 1, 0), 12);
+        let before = region_minus_loop_line(&c);
+        let mut fx = Vec::new();
+        assert_eq!(
+            c.handle(ok(t, 1, 0), 13, &mut fx),
+            Err(CoreError::StaleTask)
+        );
+        assert!(fx.is_empty());
+        assert!(
+            region_minus_loop_line(&c) == before,
+            "duplicate success wrote"
+        );
+    }
+
+    #[test]
+    fn no_task_room_keeps_runs_queued() {
+        let mut c = Core::new(Caps {
+            pipe: 2,
+            dag: 2,
+            run: 4,
+            task: 4,
+        })
+        .unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        step(&mut c, limits("d", 2, 2, Overlap::QUEUE), 2);
+        let r1 = run_of(&step(&mut c, trig("d", 1), 10));
+        let fx = step(&mut c, trig("d", 2), 11);
+        assert!(
+            matches!(fx[..], [Effect::RunQueued { .. }]),
+            "room, but no task rows"
+        );
+        let fx = step(&mut c, Input::Finish { run: r1 }, 12);
+        assert_eq!(started(&fx), [[2; 16]], "admitted once rows free up");
     }
 
     #[test]
