@@ -195,6 +195,18 @@ impl DagDef {
                 hasher.update(name.as_bytes());
                 hasher.update(b"\x04");
             }
+            // Retry and timeout change how a run behaves, so they are part of the
+            // version (defect 13). Fixed-width fields, so no separators are needed.
+            hasher.update(b"\x05");
+            hasher.update(node.retry.max_attempts.to_le_bytes());
+            hasher.update(node.retry.delay_secs.to_le_bytes());
+            match node.timeout_secs {
+                None => hasher.update([0u8]),
+                Some(t) => {
+                    hasher.update([1u8]);
+                    hasher.update(t.to_le_bytes());
+                }
+            }
         }
 
         let mut edges: Vec<(&str, &str)> = self
@@ -253,6 +265,32 @@ mod tests {
         let h2 = dag.compute_version_hash();
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 64); // SHA-256 hex
+    }
+
+    /// Defect 13: two DAGs that differ only in retry or timeout are different versions.
+    #[test]
+    fn version_hash_covers_retry_and_timeout() {
+        let hash_with = |f: &dyn Fn(&mut Node)| {
+            let mut dag = DagDef::new("train");
+            let mut n = stub_node("a");
+            f(&mut n);
+            dag.nodes.push(n);
+            dag.compute_version_hash()
+        };
+        let base = hash_with(&|_| {});
+        let variants = [
+            hash_with(&|n| n.retry.max_attempts = 3),
+            hash_with(&|n| n.retry.delay_secs = 5),
+            hash_with(&|n| n.timeout_secs = Some(30)),
+            hash_with(&|n| n.timeout_secs = Some(0)),
+        ];
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(*v, base, "variant {i} kept the base hash");
+            for w in &variants[i + 1..] {
+                assert_ne!(v, w, "two different policies collided");
+            }
+        }
+        assert_eq!(hash_with(&|n| n.timeout_secs = None), base);
     }
 
     #[test]
