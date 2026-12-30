@@ -1,10 +1,20 @@
 //! Timers for the core (design/09 §Timers), outside the region.
 //!
 //! **Contract (any implementation, including Phase 5's wheel):** a timer is a *hint*,
-//! the row is the truth. The core honours a fired entry only if the row at `idx` still
-//! has generation `generation` and that row's field for `kind` still equals `due_ms`; otherwise
-//! it drops the entry. So nothing is ever removed from a `Timers`: cancelling or
-//! rescheduling just writes the row, and stale entries die when they fire.
+//! the row is the truth. The core honours a fired entry only if all of these still hold
+//! for the row at `idx`:
+//! - its generation is `generation` (the row was not freed and reused);
+//! - its state matches the kind: `Retry` only in RetryWait, `Deadline` only while
+//!   Dispatched or Running (both kinds read `deadline_ms`, so the field alone can't
+//!   tell a stale Deadline from a live Retry);
+//! - its `attempt` is `attempt` (a new attempt can get the same `due_ms` as the old
+//!   one, so the time alone can't tell them apart);
+//! - its field for that kind still equals `due_ms`, so a rescheduled timer's old
+//!   entry is dropped.
+//!
+//! Otherwise the entry is dropped. So nothing is ever removed from a `Timers`:
+//! cancelling or rescheduling just writes the row, and stale entries die when they
+//! fire. Stale entries do make the store grow until then, which is fine for now.
 //!
 //! Implementations may return entries that share a `due_ms` in any order. Tests assert
 //! the *set* fired per call, never the order within one millisecond.
@@ -28,13 +38,16 @@ pub struct Timer {
     pub kind: TimerKind,
     pub idx: u32,
     pub generation: u32,
+    /// The task attempt the timer was armed for.
+    pub attempt: u64,
 }
 
 /// The core's timer store. See the module doc for the lazy-deletion contract.
 pub trait Timers {
     /// Adds an entry. Duplicates are allowed; the row decides which one counts.
     fn schedule(&mut self, t: Timer);
-    /// The earliest `due_ms`, for the driver's sleep. `None` when empty.
+    /// The earliest `due_ms`, for the driver's sleep. `None` when empty. It may belong
+    /// to a stale entry, so an early wake that fires nothing is expected.
     fn next_due(&self) -> Option<i64>;
     /// Moves up to `max` entries with `due_ms <= now` into `out`, earliest
     /// millisecond first. Order within one millisecond is unspecified.
@@ -93,6 +106,7 @@ mod tests {
             kind: TimerKind::Retry,
             idx,
             generation: 1,
+            attempt: 1,
         }
     }
 
