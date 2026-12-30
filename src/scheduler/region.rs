@@ -64,12 +64,14 @@ u8_enum!(
     Overlap { QUEUE = 0, SKIP = 1, ALLOW = 2 }
 );
 u8_enum!(
-    /// Run state. Only queued and running runs hold a row.
-    RunState { QUEUED = 0, RUNNING = 1 }
+    /// Run state. Only queued, running and stopping runs hold a row. A stopping run
+    /// (`FAILING` / `CANCELLING`) has its outcome fixed by the event that started the
+    /// stop, and only drains its in-flight tasks.
+    RunState { QUEUED = 0, RUNNING = 1, FAILING = 2, CANCELLING = 3 }
 );
 u8_enum!(
     /// Task state.
-    TaskState { PENDING = 0, READY = 1, DISPATCHED = 2, RUNNING = 3, DONE = 4, FAILED = 5, UNKNOWN = 6 }
+    TaskState { PENDING = 0, READY = 1, DISPATCHED = 2, RUNNING = 3, DONE = 4, FAILED = 5, UNKNOWN = 6, SKIPPED = 7, CANCELLING = 8, CANCELLED = 9 }
 );
 
 /// Task row flag bits.
