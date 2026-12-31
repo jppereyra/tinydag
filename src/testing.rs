@@ -13,8 +13,12 @@ use crate::executor::{DispatchPayload, Executor, ExecutorError, FailureKind, Tas
 #[derive(Clone, Debug)]
 pub(crate) enum MockBehavior {
     Succeed(HashMap<String, Value>),
-    Fail { code: i32 },
+    Fail {
+        code: i32,
+    },
     Panic,
+    /// Runs until cancelled, then reports `Cancelled`.
+    HangUntilCancelled,
 }
 
 /// An in-memory [`Executor`] that records every dispatch and answers from a
@@ -50,7 +54,7 @@ impl Executor for MockExecutor {
     async fn execute(
         &self,
         payload: DispatchPayload,
-        _cancel: crate::executor::CancelToken,
+        cancel: crate::executor::CancelToken,
     ) -> Result<TaskOutcome, ExecutorError> {
         let node_id = payload.node_id.clone();
         let behavior = self
@@ -65,6 +69,11 @@ impl Executor for MockExecutor {
                 outputs,
                 exit_code: Some(0),
             }),
+            MockBehavior::HangUntilCancelled => {
+                let mut cancel = cancel;
+                cancel.cancelled().await;
+                Err(ExecutorError::Cancelled { node_id })
+            }
             MockBehavior::Panic => panic!("mock executor panicked dispatching '{node_id}'"),
             MockBehavior::Fail { code } => Err(ExecutorError::TaskFailed {
                 node_id,

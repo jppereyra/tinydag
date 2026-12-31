@@ -1,0 +1,497 @@
+//! The driver (design/09 §The loop): one tokio task owns the [`Core`] and turns
+//! commands, executor reports and due timers into `Core::handle` calls. Effects run
+//! only after `handle` returns, so every effect follows a closed tick.
+//!
+//! **Lane order** is fixed (`biased` select): commands, then executor reports, then
+//! timers. Tests may rely on it.
+//!
+//! **Terminals come from the executor.** The driver never invents one, with two
+//! documented exceptions: a payload that can't be built (`DUPLICATE_OUTPUT`)
+//! becomes a `TaskFailed` before anything is spawned, and a panicked executor
+//! future is **not** reported at all. Its slot stays held (counted in
+//! `panics_leaked`), because nothing proves its processes are gone.
+//!
+//! Late reports (for attempts the core has already written off) get `StaleTask`
+//! or `Ok` back from the core; the driver ignores both and counts `StaleTask`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::clock::Clock;
+use super::core::{Core, CoreError, Effect, Input, RunOutcome, error_code};
+use super::tables::Handle;
+use crate::executor::{CancelHandle, CancelToken, Executor, ExecutorError, TaskOutcome};
+
+type Waiter = ([u8; 16], oneshot::Sender<RunOutcome>);
+
+enum Command {
+    Input {
+        input: Input,
+        waiter: Option<Waiter>,
+        reply: oneshot::Sender<Result<(), CoreError>>,
+    },
+    Quiesce(oneshot::Sender<()>),
+}
+
+struct Report {
+    task: Handle,
+    attempt: u64,
+    result: Result<Result<TaskOutcome, ExecutorError>, tokio::task::JoinError>,
+}
+
+/// Counters the driver keeps outside the core.
+#[derive(Debug, Default)]
+pub struct DriverStats {
+    /// Executor futures that panicked; each one's dispatch slot stays held.
+    pub panics_leaked: AtomicU64,
+    /// Reports the core answered with `StaleTask` (ignored).
+    pub late_reports: AtomicU64,
+}
+
+/// A handle to a running driver. Cheap to clone. Panics if the driver task is gone.
+#[derive(Clone)]
+pub struct DriverHandle {
+    tx: mpsc::UnboundedSender<Command>,
+    stats: Arc<DriverStats>,
+}
+
+impl DriverHandle {
+    /// Applies one input and returns the core's answer.
+    pub async fn input(&self, input: Input) -> Result<(), CoreError> {
+        self.send(input, None).await
+    }
+
+    /// Triggers a manual run. The returned receiver resolves when the run finishes.
+    /// The waiter is registered inside the same command that admits the run, so a
+    /// run that finishes at once can't be missed (defect 8).
+    pub async fn trigger(
+        &self,
+        dag_id: &str,
+        run_id: [u8; 16],
+    ) -> Result<oneshot::Receiver<RunOutcome>, CoreError> {
+        let (tx, rx) = oneshot::channel();
+        let input = Input::Trigger {
+            dag_id: dag_id.to_string(),
+            run_id,
+        };
+        self.send(input, Some((run_id, tx))).await?;
+        Ok(rx)
+    }
+
+    /// Returns once nothing is in flight: no command or report queued and no
+    /// executor attempt running. Armed timers don't count.
+    pub async fn quiesce(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Quiesce(tx))
+            .expect("driver is running");
+        rx.await.expect("driver is running");
+    }
+
+    pub fn stats(&self) -> &DriverStats {
+        &self.stats
+    }
+
+    async fn send(&self, input: Input, waiter: Option<Waiter>) -> Result<(), CoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Command::Input {
+                input,
+                waiter,
+                reply,
+            })
+            .expect("driver is running");
+        rx.await.expect("driver is running")
+    }
+}
+
+/// Starts the driver task. It stops when every [`DriverHandle`] is dropped.
+pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> DriverHandle {
+    let (tx, commands) = mpsc::unbounded_channel();
+    let (report_tx, reports) = mpsc::unbounded_channel();
+    let stats = Arc::new(DriverStats::default());
+    let driver = Driver {
+        core,
+        executor,
+        clock,
+        report_tx,
+        in_flight: HashMap::new(),
+        waiters: HashMap::new(),
+        quiescers: Vec::new(),
+        follow_ups: VecDeque::new(),
+        stats: Arc::clone(&stats),
+    };
+    tokio::spawn(driver.run(commands, reports));
+    DriverHandle { tx, stats }
+}
+
+/// `(row index, generation, attempt)` of a dispatched attempt.
+type AttemptKey = (u32, u32, u64);
+
+fn key(task: Handle, attempt: u64) -> AttemptKey {
+    (task.idx, task.generation, attempt)
+}
+
+struct Driver {
+    core: Core,
+    executor: Arc<dyn Executor>,
+    clock: Arc<dyn Clock>,
+    report_tx: mpsc::UnboundedSender<Report>,
+    in_flight: HashMap<AttemptKey, CancelHandle>,
+    waiters: HashMap<[u8; 16], oneshot::Sender<RunOutcome>>,
+    quiescers: Vec<oneshot::Sender<()>>,
+    /// Inputs produced while applying effects, fed right after.
+    follow_ups: VecDeque<Input>,
+    stats: Arc<DriverStats>,
+}
+
+impl Driver {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut reports: mpsc::UnboundedReceiver<Report>,
+    ) {
+        loop {
+            let due = self.core.next_due();
+            let clock = Arc::clone(&self.clock);
+            tokio::select! {
+                biased;
+                cmd = commands.recv() => match cmd {
+                    Some(cmd) => self.command(cmd),
+                    None => return,
+                },
+                Some(report) = reports.recv() => self.report(report),
+                () = clock.sleep_until_ms(due.unwrap_or(i64::MAX)), if due.is_some() => {
+                    let _ = self.feed(Input::Tick);
+                }
+            }
+            if self.in_flight.is_empty()
+                && self.follow_ups.is_empty()
+                && commands.is_empty()
+                && reports.is_empty()
+            {
+                for q in self.quiescers.drain(..) {
+                    let _ = q.send(());
+                }
+            }
+        }
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Quiesce(q) => self.quiescers.push(q),
+            Command::Input {
+                input,
+                waiter,
+                reply,
+            } => {
+                // Never replace the waiter of a live run (that trigger will fail with
+                // DuplicateRunId); remove ours if the input fails.
+                let mut ours = None;
+                if let Some((id, w)) = waiter
+                    && !self.waiters.contains_key(&id)
+                {
+                    self.waiters.insert(id, w);
+                    ours = Some(id);
+                }
+                let result = self.feed(input);
+                if result.is_err()
+                    && let Some(id) = ours
+                {
+                    self.waiters.remove(&id);
+                }
+                // The caller may have stopped waiting; the input still applied.
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn report(&mut self, r: Report) {
+        self.in_flight.remove(&key(r.task, r.attempt));
+        let (task, attempt) = (r.task, r.attempt);
+        let input = match r.result {
+            Err(join) => {
+                // No terminal: nothing proves the attempt's processes are gone.
+                self.stats.panics_leaked.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(error = %join, "executor future panicked; its slot stays held");
+                return;
+            }
+            Ok(Ok(out)) => Input::TaskSucceeded {
+                task,
+                attempt,
+                outputs: serde_json::Value::Object(out.outputs.into_iter().collect()),
+            },
+            Ok(Err(e)) => Input::TaskFailed {
+                task,
+                attempt,
+                error: match e {
+                    ExecutorError::OperatorExited { .. } => error_code::EXITED_NO_REPORT,
+                    ExecutorError::TaskTimedOut { .. } => error_code::TIMED_OUT,
+                    _ => error_code::FAILED,
+                },
+            },
+        };
+        if self.feed(input) == Err(CoreError::StaleTask) {
+            self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One `Core::handle`, its effects, then any follow-up inputs they produced.
+    fn feed(&mut self, input: Input) -> Result<(), CoreError> {
+        let result = self.tick(input);
+        while let Some(next) = self.follow_ups.pop_front() {
+            let _ = self.tick(next);
+        }
+        result
+    }
+
+    fn tick(&mut self, input: Input) -> Result<(), CoreError> {
+        let mut effects = Vec::new();
+        let result = self.core.handle(input, self.clock.now_ms(), &mut effects);
+        // The tick is closed: effects may run now.
+        for e in effects {
+            self.apply(e);
+        }
+        result
+    }
+
+    fn apply(&mut self, e: Effect) {
+        match e {
+            Effect::Dispatch { task, attempt, .. } => self.dispatch(task, attempt),
+            Effect::Cancel { task, attempt, .. } => {
+                if let Some(h) = self.in_flight.get(&key(task, attempt)) {
+                    h.cancel();
+                }
+            }
+            Effect::RunFinished { run_id, outcome } => {
+                if let Some(w) = self.waiters.remove(&run_id) {
+                    let _ = w.send(outcome);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch(&mut self, task: Handle, attempt: u64) {
+        let payload = match self.core.payload(task) {
+            Ok(p) => p,
+            Err(e) => {
+                // The effect failed before anything ran: report it as an input.
+                let error = match e {
+                    CoreError::DuplicateOutput { .. } => error_code::DUPLICATE_OUTPUT,
+                    _ => error_code::FAILED,
+                };
+                self.follow_ups.push_back(Input::TaskFailed {
+                    task,
+                    attempt,
+                    error,
+                });
+                return;
+            }
+        };
+        let (handle, token) = CancelToken::pair();
+        self.in_flight.insert(key(task, attempt), handle);
+        let executor = Arc::clone(&self.executor);
+        let job = tokio::spawn(async move { executor.execute(payload, token).await });
+        let tx = self.report_tx.clone();
+        // One report per attempt: the join result, panics included.
+        tokio::spawn(async move {
+            let result = job.await;
+            let _ = tx.send(Report {
+                task,
+                attempt,
+                result,
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::dag::{DagDef, Edge, Node};
+    use crate::scheduler::clock::TestClock;
+    use crate::scheduler::tables::Caps;
+    use crate::testing::{MockBehavior, MockExecutor};
+
+    fn dag(id: &str, nodes: &[(&str, &[&str], &[&str])], edges: &[(&str, &str)]) -> Arc<DagDef> {
+        let mut d = DagDef::new(id);
+        d.nodes = nodes
+            .iter()
+            .map(|(n, inputs, outputs)| Node {
+                id: (*n).to_string(),
+                task_ref: crate::operators::TaskRef::stub(),
+                retry: Default::default(),
+                timeout_secs: None,
+                inputs: inputs.iter().map(|s| (*s).to_string()).collect(),
+                outputs: outputs.iter().map(|s| (*s).to_string()).collect(),
+            })
+            .collect();
+        d.edges = edges
+            .iter()
+            .map(|(f, t)| Edge {
+                from: (*f).to_string(),
+                to: (*t).to_string(),
+            })
+            .collect();
+        d.version_hash = d.compute_version_hash();
+        Arc::new(d)
+    }
+
+    fn diamond(id: &str) -> Arc<DagDef> {
+        dag(
+            id,
+            &[
+                ("a", &[], &[]),
+                ("b", &[], &[]),
+                ("c", &[], &[]),
+                ("d", &[], &[]),
+            ],
+            &[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")],
+        )
+    }
+
+    fn start(mock: MockExecutor) -> (DriverHandle, Arc<MockExecutor>, Arc<TestClock>) {
+        let core = Core::new(Caps {
+            pipe: 8,
+            dag: 8,
+            run: 16,
+            task: 64,
+        })
+        .unwrap();
+        let mock = Arc::new(mock);
+        let clock = Arc::new(TestClock::new(1_000));
+        let h = spawn(core, mock.clone(), clock.clone());
+        (h, mock, clock)
+    }
+
+    async fn outcome(rx: oneshot::Receiver<RunOutcome>) -> RunOutcome {
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("run finished")
+            .expect("waiter kept")
+    }
+
+    /// Also defect 8: the mock finishes at once, and the waiter still sees it.
+    #[tokio::test]
+    async fn diamond_runs_to_completion() {
+        let (h, mock, _) = start(MockExecutor::new());
+        h.input(Input::Register(diamond("d"))).await.unwrap();
+        let done = h.trigger("d", [1; 16]).await.unwrap();
+        assert_eq!(outcome(done).await, RunOutcome::Succeeded);
+        let order = mock.dispatch_order();
+        assert_eq!(order.first().map(String::as_str), Some("a"));
+        assert_eq!(order.last().map(String::as_str), Some("d"));
+    }
+
+    /// Pin 1 and fail-fast with a long sibling: the sibling is cancelled through its
+    /// token and its own `Cancelled` is the one terminal the core sees.
+    #[tokio::test]
+    async fn fail_fast_cancels_the_long_sibling() {
+        let mock = MockExecutor::new()
+            .with("b", MockBehavior::Fail { code: 1 })
+            .with("c", MockBehavior::HangUntilCancelled);
+        let (h, mock, _) = start(mock);
+        h.input(Input::Register(diamond("d"))).await.unwrap();
+        let done = h.trigger("d", [1; 16]).await.unwrap();
+        assert_eq!(outcome(done).await, RunOutcome::Failed);
+        assert!(
+            !mock.dispatch_order().iter().any(|n| n == "d"),
+            "d was skipped"
+        );
+        h.quiesce().await;
+        assert_eq!(h.stats().late_reports.load(Ordering::Relaxed), 0);
+    }
+
+    /// Pin 2 (per 053): a panic is counted, its slot stays held, the driver keeps going.
+    #[tokio::test]
+    async fn a_panicking_executor_leaks_its_slot_and_the_driver_survives() {
+        let mock = MockExecutor::new().with("boom", MockBehavior::Panic);
+        let (h, _, _) = start(mock);
+        h.input(Input::Register(dag("p", &[("boom", &[], &[])], &[])))
+            .await
+            .unwrap();
+        h.input(Input::Register(dag("q", &[("fine", &[], &[])], &[])))
+            .await
+            .unwrap();
+        let _stuck = h.trigger("p", [1; 16]).await.unwrap();
+        h.quiesce().await;
+        assert_eq!(h.stats().panics_leaked.load(Ordering::Relaxed), 1);
+        let done = h.trigger("q", [2; 16]).await.unwrap();
+        assert_eq!(outcome(done).await, RunOutcome::Succeeded);
+    }
+
+    /// Pin 4: a caller that drops its reply doesn't hurt the driver, and the input
+    /// still applies.
+    #[tokio::test]
+    async fn a_dropped_reply_still_applies() {
+        let (h, _, _) = start(MockExecutor::new());
+        let (reply, rx) = oneshot::channel();
+        drop(rx);
+        h.tx.send(Command::Input {
+            input: Input::Register(diamond("d")),
+            waiter: None,
+            reply,
+        })
+        .unwrap();
+        h.quiesce().await;
+        let done = h.trigger("d", [1; 16]).await.unwrap();
+        assert_eq!(outcome(done).await, RunOutcome::Succeeded);
+    }
+
+    /// Pin 5 and Livia 058: a payload that can't be built fails the attempt as an
+    /// input, without a retry and without reaching the executor.
+    #[tokio::test]
+    async fn an_unbuildable_payload_fails_the_run_without_retry() {
+        let y: HashMap<String, serde_json::Value> =
+            [("y".to_string(), serde_json::json!(1))].into();
+        let mock = MockExecutor::new()
+            .with("b", MockBehavior::Succeed(y.clone()))
+            .with("c", MockBehavior::Succeed(y));
+        let (h, mock, _) = start(mock);
+        let mut d = (*dag(
+            "d",
+            &[
+                ("a", &[], &[]),
+                ("b", &[], &["y"]),
+                ("c", &[], &["y"]),
+                ("d", &["y"], &[]),
+            ],
+            &[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")],
+        ))
+        .clone();
+        d.nodes[3].retry.max_attempts = 3;
+        d.version_hash = d.compute_version_hash();
+        h.input(Input::Register(Arc::new(d))).await.unwrap();
+        let done = h.trigger("d", [1; 16]).await.unwrap();
+        assert_eq!(outcome(done).await, RunOutcome::Failed);
+        assert!(!mock.dispatch_order().iter().any(|n| n == "d"));
+    }
+
+    /// Pin 7: an armed far-future timer doesn't block quiesce; moving the clock
+    /// fires it and the retry runs.
+    #[tokio::test]
+    async fn quiesce_ignores_armed_timers_and_the_clock_fires_them() {
+        let mock = MockExecutor::new().with("r", MockBehavior::Fail { code: 1 });
+        let (h, mock, clock) = start(mock);
+        let mut d = (*dag("r", &[("r", &[], &[])], &[])).clone();
+        d.nodes[0].retry.max_attempts = 2;
+        d.nodes[0].retry.delay_secs = 3_600;
+        d.version_hash = d.compute_version_hash();
+        h.input(Input::Register(Arc::new(d))).await.unwrap();
+        let done = h.trigger("r", [1; 16]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), h.quiesce())
+            .await
+            .expect("quiesce returned with a timer armed");
+        assert_eq!(mock.dispatch_order().len(), 1, "the retry waits");
+        clock.advance(3_600_000);
+        assert_eq!(outcome(done).await, RunOutcome::Failed);
+        assert_eq!(mock.dispatch_order().len(), 2, "one retry ran");
+    }
+}
