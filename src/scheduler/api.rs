@@ -151,6 +151,15 @@ impl Scheduler {
         self.driver.drain().await;
     }
 
+    /// Run and task events from now on. The channel is bounded; a subscriber
+    /// that falls behind gets `RecvError::Lagged(n)` and loses the oldest
+    /// events, and the scheduler never waits for it. Once the scheduler has
+    /// stopped (`shutdown`, `drain`, or the last clone dropped), `recv` returns
+    /// `RecvError::Closed`, so `while let Ok(e) = rx.recv().await` ends.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.driver.subscribe()
+    }
+
     pub fn stats(&self) -> Stats {
         use std::sync::atomic::Ordering::Relaxed;
         let d = self.driver.stats();
@@ -162,22 +171,7 @@ impl Scheduler {
     }
 }
 
-/// A run's id. `Display` gives 32 lowercase hex digits, as in
-/// `RunContext::run_id`; `cancel` takes it back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RunId([u8; 16]);
-
-impl RunId {
-    pub fn as_bytes(&self) -> &[u8; 16] {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for RunId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
-    }
-}
+pub use super::events::{Event, RunId};
 
 /// One triggered run.
 pub struct RunHandle {
@@ -419,5 +413,109 @@ mod tests {
         assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
         assert_eq!(mock.dispatch_order().len(), 2);
         s.drain().await; // already stopped: returns at once
+    }
+
+    /// 5c: a subscriber sees the run's transitions in order, and (Livia 078)
+    /// the id the executor gets is the id the handle prints.
+    #[tokio::test]
+    async fn events_follow_a_run() {
+        let mock = Arc::new(MockExecutor::new());
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(Arc::new(TestClock::new(1_000)))
+            .build()
+            .await
+            .unwrap();
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        let mut events = s.subscribe();
+        let run = s.trigger("d").await.unwrap();
+        let run_id = run.run_id();
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        let mut seen = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            seen.push(e);
+        }
+        // Capacity is free, so the run starts at once: no RunQueued.
+        assert_eq!(seen.first(), Some(&Event::RunStarted { run_id }));
+        assert!(!seen.contains(&Event::RunQueued { run_id }));
+        let dispatched: Vec<u16> = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::TaskDispatched {
+                    node, run_id: r, ..
+                } if *r == run_id => Some(*node),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dispatched, vec![0, 1]);
+        assert_eq!(
+            seen.last(),
+            Some(&Event::RunFinished {
+                run_id,
+                outcome: RunOutcome::Succeeded
+            })
+        );
+        for p in mock.dispatched() {
+            assert_eq!(p.ctx.run_id, run_id.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_subscriber_lags_and_the_scheduler_does_not_wait() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a"], &[])).await.unwrap();
+        let mut events = s.subscribe();
+        // A one-node run emits 3 events (started, dispatched, finished), so
+        // CAPACITY runs overflow the buffer whatever the exact count.
+        let runs = crate::scheduler::events::CAPACITY;
+        for _ in 0..runs {
+            let run = s.trigger("d").await.unwrap();
+            assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+        ));
+    }
+
+    /// Livia 081: the stream closes when the scheduler stops, so a
+    /// `while let Ok(e) = rx.recv().await` loop ends.
+    async fn closed(mut rx: tokio::sync::broadcast::Receiver<Event>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(_) => continue, // drain what's buffered
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "the event stream closed");
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_closes_after_shutdown() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a"], &[])).await.unwrap();
+        let rx = s.subscribe();
+        let run = s.trigger("d").await.unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        s.shutdown().await;
+        closed(rx).await;
+        closed(s.subscribe()).await; // subscribing after the stop: already closed
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_closes_after_drain() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a"], &[])).await.unwrap();
+        let rx = s.subscribe();
+        let _run = s.trigger("d").await.unwrap();
+        s.drain().await;
+        closed(rx).await;
+        closed(s.subscribe()).await;
     }
 }

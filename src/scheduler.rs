@@ -9,6 +9,7 @@ pub mod blocks;
 pub mod clock;
 pub mod core;
 pub mod driver;
+pub mod events;
 pub mod region;
 pub mod tables;
 pub mod timers;
