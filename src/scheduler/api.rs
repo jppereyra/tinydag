@@ -153,7 +153,9 @@ impl Scheduler {
 
     /// Run and task events from now on. The channel is bounded; a subscriber
     /// that falls behind gets `RecvError::Lagged(n)` and loses the oldest
-    /// events, and the scheduler never waits for it.
+    /// events, and the scheduler never waits for it. Once the scheduler has
+    /// stopped (`shutdown`, `drain`, or the last clone dropped), `recv` returns
+    /// `RecvError::Closed`, so `while let Ok(e) = rx.recv().await` ends.
     pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
         self.driver.subscribe()
     }
@@ -475,5 +477,45 @@ mod tests {
             events.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
         ));
+    }
+
+    /// Livia 081: the stream closes when the scheduler stops, so a
+    /// `while let Ok(e) = rx.recv().await` loop ends.
+    async fn closed(mut rx: tokio::sync::broadcast::Receiver<Event>) {
+        use tokio::sync::broadcast::error::RecvError;
+        let end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(_) => continue, // drain what's buffered
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        })
+        .await;
+        assert!(end.is_ok(), "the event stream closed");
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_closes_after_shutdown() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a"], &[])).await.unwrap();
+        let rx = s.subscribe();
+        let run = s.trigger("d").await.unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        s.shutdown().await;
+        closed(rx).await;
+        closed(s.subscribe()).await; // subscribing after the stop: already closed
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_closes_after_drain() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a"], &[])).await.unwrap();
+        let rx = s.subscribe();
+        let _run = s.trigger("d").await.unwrap();
+        s.drain().await;
+        closed(rx).await;
+        closed(s.subscribe()).await;
     }
 }

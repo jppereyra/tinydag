@@ -66,7 +66,9 @@ pub struct DriverStats {
 pub struct DriverHandle {
     tx: mpsc::UnboundedSender<Command>,
     stats: Arc<DriverStats>,
-    events: broadcast::Sender<Event>,
+    /// Weak: only the driver task holds the strong sender, so the stream
+    /// closes (`RecvError::Closed`) when the driver stops.
+    events: broadcast::WeakSender<Event>,
 }
 
 impl DriverHandle {
@@ -123,9 +125,13 @@ impl DriverHandle {
         }
     }
 
-    /// A receiver for every event from now on. See [`super::events`].
+    /// A receiver for every event from now on. See [`super::events`]. After
+    /// the driver has stopped, the receiver is already closed.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+        match self.events.upgrade() {
+            Some(tx) => tx.subscribe(),
+            None => broadcast::channel(1).1, // sender dropped at once: closed
+        }
     }
 
     pub fn stats(&self) -> &DriverStats {
@@ -152,8 +158,9 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
     let (report_tx, reports) = mpsc::unbounded_channel();
     let stats = Arc::new(DriverStats::default());
     let (events, _) = broadcast::channel(super::events::CAPACITY);
+    let weak_events = events.downgrade();
     let driver = Driver {
-        events: events.clone(),
+        events, // the only strong sender: dropped when `run` returns
         core,
         executor,
         clock,
@@ -168,7 +175,11 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         stop_replies: Vec::new(),
     };
     tokio::spawn(driver.run(commands, reports));
-    DriverHandle { tx, stats, events }
+    DriverHandle {
+        tx,
+        stats,
+        events: weak_events,
+    }
 }
 
 /// `(row index, generation, attempt)` of a dispatched attempt.

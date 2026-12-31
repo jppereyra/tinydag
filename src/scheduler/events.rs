@@ -3,7 +3,8 @@
 //! The channel is bounded and the driver never waits on it: a subscriber that
 //! falls behind loses the oldest events and its next `recv` returns
 //! `RecvError::Lagged(n)` with how many it missed. With no subscribers, events
-//! are simply dropped.
+//! are simply dropped. When the scheduler stops, every receiver drains what
+//! is buffered and then gets `RecvError::Closed`.
 
 use super::core::{Effect, RunOutcome};
 
@@ -27,7 +28,8 @@ impl std::fmt::Display for RunId {
     }
 }
 
-/// One transition. `node` is the index into the DAG's `nodes`.
+/// One transition. `node` is the index into the `nodes` of the DAG version the
+/// run was started with (a later re-registration doesn't change it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     RunQueued {
