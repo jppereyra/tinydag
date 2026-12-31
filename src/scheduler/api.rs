@@ -78,6 +78,12 @@ impl SchedulerBuilder {
 }
 
 /// A running scheduler. Cheap to clone; it stops when the last clone is dropped.
+///
+/// **Call [`Scheduler::shutdown`] and await it before the tokio runtime exits.**
+/// Dropping is only a safety net: it cancels in the background, so if the runtime
+/// is shutting down too (say, at the end of `#[tokio::main]`), the executor's
+/// supervisor tasks are killed partway through stopping their process groups,
+/// and those groups are orphaned.
 #[derive(Clone)]
 pub struct Scheduler {
     driver: DriverHandle,
@@ -130,7 +136,8 @@ impl Scheduler {
     /// Abort: cancels every run, refuses new calls (`ShuttingDown`), and returns
     /// once every in-flight attempt has stopped (with `LocalExecutor`, once each
     /// attempt's process group is gone). Runs finish as `Cancelled`. Dropping the
-    /// last `Scheduler` clone does the same in the background.
+    /// last `Scheduler` clone does the same in the background, but only while the
+    /// runtime is still running, so await this before the runtime exits.
     pub async fn shutdown(&self) {
         self.driver.shutdown().await;
     }
