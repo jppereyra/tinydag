@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use super::clock::{Clock, SystemClock};
-use super::core::{Core, CoreError, Input, Limits, RunOutcome};
+use super::core::{Core, CoreError, Input, Limits};
 use super::driver::{self, DriverHandle};
 use super::tables::Caps;
 use crate::dag::DagDef;
@@ -171,6 +171,7 @@ impl Scheduler {
     }
 }
 
+pub use super::core::RunOutcome;
 pub use super::driver::{FailureCause, RunResult, TaskFailure};
 pub use super::events::{Event, RunId};
 
