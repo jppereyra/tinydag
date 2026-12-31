@@ -1,15 +1,19 @@
 //! Time for the scheduler (design/09 §The loop): milliseconds as `i64`, injected.
 //!
 //! The pure core never reads a clock; the driver reads one and passes `now_ms` in.
-//! `TestClock` is set by hand so tests decide what time it is. (Sleeping until a
-//! deadline arrives with the driver in slice 5.)
+//! `TestClock` is set by hand so tests decide what time it is, and its sleepers
+//! wake when it moves.
 
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
+
+    /// Resolves once `now_ms() >= due_ms`.
+    fn sleep_until_ms(&self, due_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 /// Wall-clock time.
@@ -23,33 +27,51 @@ impl Clock for SystemClock {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
     }
+
+    fn sleep_until_ms(&self, due_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let wait = u64::try_from(due_ms.saturating_sub(self.now_ms())).unwrap_or(0);
+        Box::pin(tokio::time::sleep(Duration::from_millis(wait)))
+    }
 }
 
-/// A clock that only moves when a test moves it.
-#[derive(Debug, Default)]
+/// A clock that only moves when a test moves it. Sleepers wake when it does.
+#[derive(Debug)]
 pub struct TestClock {
-    now: AtomicI64,
+    now: tokio::sync::watch::Sender<i64>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 impl TestClock {
     pub fn new(now_ms: i64) -> Self {
         Self {
-            now: AtomicI64::new(now_ms),
+            now: tokio::sync::watch::Sender::new(now_ms),
         }
     }
 
     pub fn set(&self, now_ms: i64) {
-        self.now.store(now_ms, Ordering::SeqCst);
+        self.now.send_replace(now_ms);
     }
 
     pub fn advance(&self, ms: i64) {
-        self.now.fetch_add(ms, Ordering::SeqCst);
+        self.now.send_modify(|n| *n += ms);
     }
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
-        self.now.load(Ordering::SeqCst)
+        *self.now.borrow()
+    }
+
+    fn sleep_until_ms(&self, due_ms: i64) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let mut rx = self.now.subscribe();
+        Box::pin(async move {
+            let _ = rx.wait_for(|&n| n >= due_ms).await;
+        })
     }
 }
 

@@ -7,6 +7,7 @@ pub mod alloc;
 pub mod blocks;
 pub mod clock;
 pub mod core;
+pub mod driver;
 pub mod region;
 pub mod tables;
 pub mod timers;
