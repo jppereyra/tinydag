@@ -145,7 +145,8 @@ impl Scheduler {
     /// Drain: refuses new calls except `cancel` (`ShuttingDown`), lets every
     /// queued and running run finish, retries included, then stops. Never
     /// returns while an attempt is stuck (see [`Stats::stuck_attempts`]); call
-    /// `shutdown` to turn a drain into an abort.
+    /// `shutdown` to turn a drain into an abort. After the scheduler has
+    /// stopped, `drain` returns at once.
     pub async fn drain(&self) {
         self.driver.drain().await;
     }
@@ -364,5 +365,38 @@ mod tests {
             .expect("shutdown returned");
         drain.await.unwrap();
         assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
+    }
+
+    /// Livia 072: a drain waits through retry backoff, and the retry runs.
+    #[tokio::test]
+    async fn drain_waits_through_a_retry_backoff() {
+        let mock =
+            Arc::new(MockExecutor::new().with("r", MockBehavior::FailFirst { times: 1, code: 1 }));
+        let clock = Arc::new(TestClock::new(1_000));
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(clock.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut d = dag("d", &["r"], &[]);
+        d.nodes[0].retry.max_attempts = 2;
+        d.nodes[0].retry.delay_secs = 60;
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let run = s.trigger("d").await.unwrap();
+        s.quiesce().await; // first attempt failed, retry timer armed
+        assert_eq!(mock.dispatch_order().len(), 1);
+        let drainer = s.clone();
+        let drain = tokio::spawn(async move { drainer.drain().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!drain.is_finished(), "the drain waits for the retry");
+        clock.advance(60_000);
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain returned after the retry")
+            .unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        assert_eq!(mock.dispatch_order().len(), 2);
+        s.drain().await; // already stopped: returns at once
     }
 }
