@@ -640,4 +640,29 @@ mod tests {
         assert!(r.first_failure.is_none());
         assert!(r.outputs.contains_key("r"));
     }
+
+    /// Livia 089 point 2: two concurrent `register`s of one dag_id; exactly one
+    /// wins. The core checks and inserts in one tick, so no wrapper lock is
+    /// needed for the old `Scheduler`'s duplicate rejection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_registers_of_one_id_admit_exactly_one() {
+        let s = scheduler(MockExecutor::new()).await;
+        for round in 0..20 {
+            let id = format!("d{round}");
+            let tasks: Vec<_> = (0..8)
+                .map(|_| {
+                    let (s, id) = (s.clone(), id.clone());
+                    tokio::spawn(async move { s.register(dag(&id, &["a"], &[])).await })
+                })
+                .collect();
+            let mut wins = 0;
+            for t in tasks {
+                match t.await.unwrap() {
+                    Ok(()) => wins += 1,
+                    Err(e) => assert_eq!(e, CoreError::DuplicateDagId(id.clone())),
+                }
+            }
+            assert_eq!(wins, 1, "round {round}");
+        }
+    }
 }
