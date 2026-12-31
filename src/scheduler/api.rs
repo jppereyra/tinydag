@@ -1,6 +1,6 @@
 //! The public face of the new scheduler (design/09 §Public API), first slice:
 //! build one, register DAGs, trigger runs and wait for them, cancel, quiesce, and
-//! read counters. Shutdown and the event stream come next.
+//! read counters, shut down. `Shutdown::Drain` and the event stream come next.
 //!
 //! ```ignore
 //! let s = SchedulerBuilder::new(executor).build().await?;
@@ -127,6 +127,14 @@ impl Scheduler {
         self.driver.quiesce().await;
     }
 
+    /// Abort: cancels every run, refuses new calls (`ShuttingDown`), and returns
+    /// once every in-flight attempt has stopped (with `LocalExecutor`, once each
+    /// attempt's process group is gone). Runs finish as `Cancelled`. Dropping the
+    /// last `Scheduler` clone does the same in the background.
+    pub async fn shutdown(&self) {
+        self.driver.shutdown().await;
+    }
+
     pub fn stats(&self) -> Stats {
         use std::sync::atomic::Ordering::Relaxed;
         let d = self.driver.stats();
@@ -250,12 +258,40 @@ mod tests {
         assert_eq!(s.stats().stuck_attempts, 1);
     }
 
-    #[tokio::test]
-    async fn waiting_after_the_scheduler_stops_is_none() {
-        let s = scheduler(MockExecutor::new().with("h", MockBehavior::HangUntilCancelled)).await;
+    async fn hanging() -> (Scheduler, Arc<MockExecutor>) {
+        let mock = Arc::new(MockExecutor::new().with("h", MockBehavior::HangUntilCancelled));
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(Arc::new(TestClock::new(1_000)))
+            .build()
+            .await
+            .unwrap();
         s.register(dag("d", &["h"], &[])).await.unwrap();
+        (s, mock)
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_runs_and_waits_for_attempts() {
+        let (s, mock) = hanging().await;
         let run = s.trigger("d").await.unwrap();
+        s.quiesce().await;
+        // An attempt is running. Shutdown fires its token and waits for its report.
+        tokio::time::timeout(Duration::from_secs(10), s.shutdown())
+            .await
+            .expect("shutdown returned");
+        assert_eq!(mock.cancelled(), 1);
+        assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
+        assert_eq!(s.trigger("d").await.err(), Some(CoreError::ShuttingDown));
+        s.quiesce().await; // a stopped scheduler is trivially quiet
+    }
+
+    /// Livia 067: dropping the scheduler must not leave attempts running.
+    #[tokio::test]
+    async fn dropping_the_scheduler_cancels_running_attempts() {
+        let (s, mock) = hanging().await;
+        let run = s.trigger("d").await.unwrap();
+        s.quiesce().await;
         drop(s);
-        assert_eq!(wait(run).await, None);
+        assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
+        assert_eq!(mock.cancelled(), 1, "the token fired");
     }
 }

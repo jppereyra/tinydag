@@ -216,6 +216,9 @@ pub enum CoreError {
         node_id: String,
         output_name: String,
     },
+    /// The scheduler is shutting down and takes no new inputs.
+    #[error("the scheduler is shutting down")]
+    ShuttingDown,
     /// `Cancel` for a run_id that is not queued or running.
     #[error("no queued or running run with this run_id")]
     UnknownRun,
@@ -1011,6 +1014,11 @@ impl Core {
     /// wake that fires nothing is expected).
     pub fn next_due(&self) -> Option<i64> {
         self.timers.next_due()
+    }
+
+    /// Every queued or running run, in run_id order.
+    pub fn live_run_ids(&self) -> Vec<[u8; 16]> {
+        self.runs.keys().copied().collect()
     }
 
     /// Dispatch slots held right now (attempts dispatched and not yet terminal).

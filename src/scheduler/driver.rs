@@ -40,6 +40,7 @@ enum Command {
         reply: oneshot::Sender<Result<(), CoreError>>,
     },
     Quiesce(oneshot::Sender<()>),
+    Shutdown(oneshot::Sender<()>),
 }
 
 struct Report {
@@ -57,7 +58,8 @@ pub struct DriverStats {
     pub late_reports: AtomicU64,
 }
 
-/// A handle to a running driver. Cheap to clone. Panics if the driver task is gone.
+/// A handle to a running driver. Cheap to clone. Once the driver has stopped, calls
+/// return `ShuttingDown`.
 #[derive(Clone)]
 pub struct DriverHandle {
     tx: mpsc::UnboundedSender<Command>,
@@ -91,10 +93,20 @@ impl DriverHandle {
     /// executor attempt running. Armed timers don't count.
     pub async fn quiesce(&self) {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(Command::Quiesce(tx))
-            .expect("driver is running");
-        rx.await.expect("driver is running");
+        if self.tx.send(Command::Quiesce(tx)).is_ok() {
+            let _ = rx.await; // a stopped driver is trivially quiet
+        }
+    }
+
+    /// Abort: cancels every run, refuses new inputs (`ShuttingDown`), and returns
+    /// once every in-flight attempt has reported. With `LocalExecutor` that means
+    /// each attempt's process group is gone. Dropping every handle does the same
+    /// in the background.
+    pub async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Command::Shutdown(tx)).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     pub fn stats(&self) -> &DriverStats {
@@ -103,14 +115,15 @@ impl DriverHandle {
 
     async fn send(&self, input: Input, waiter: Option<Waiter>) -> Result<(), CoreError> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(Command::Input {
-                input,
-                waiter,
-                reply,
-            })
-            .expect("driver is running");
-        rx.await.expect("driver is running")
+        let cmd = Command::Input {
+            input,
+            waiter,
+            reply,
+        };
+        if self.tx.send(cmd).is_err() {
+            return Err(CoreError::ShuttingDown); // the driver has stopped
+        }
+        rx.await.unwrap_or(Err(CoreError::ShuttingDown))
     }
 }
 
@@ -129,6 +142,8 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         quiescers: Vec::new(),
         follow_ups: VecDeque::new(),
         stats: Arc::clone(&stats),
+        stopping: false,
+        stop_replies: Vec::new(),
     };
     tokio::spawn(driver.run(commands, reports));
     DriverHandle { tx, stats }
@@ -152,6 +167,10 @@ struct Driver {
     /// Inputs produced while applying effects, fed right after.
     follow_ups: VecDeque<Input>,
     stats: Arc<DriverStats>,
+    /// Set by `Shutdown` or when every handle is dropped: no new inputs, exit once
+    /// nothing is in flight.
+    stopping: bool,
+    stop_replies: Vec<oneshot::Sender<()>>,
 }
 
 impl Driver {
@@ -160,14 +179,19 @@ impl Driver {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut reports: mpsc::UnboundedReceiver<Report>,
     ) {
+        let mut commands_open = true;
         loop {
             let due = self.core.next_due();
             let clock = Arc::clone(&self.clock);
             tokio::select! {
                 biased;
-                cmd = commands.recv() => match cmd {
+                cmd = commands.recv(), if commands_open => match cmd {
                     Some(cmd) => self.command(cmd),
-                    None => return,
+                    // Every handle is gone: dropped attempts must not keep running.
+                    None => {
+                        commands_open = false;
+                        self.begin_stop();
+                    }
                 },
                 Some(report) = reports.recv() => self.report(report),
                 () = clock.sleep_until_ms(due.unwrap_or(i64::MAX)), if due.is_some() => {
@@ -183,12 +207,37 @@ impl Driver {
                     let _ = q.send(());
                 }
             }
+            if self.stopping && self.in_flight.is_empty() {
+                for r in self.stop_replies.drain(..) {
+                    let _ = r.send(());
+                }
+                return;
+            }
         }
+    }
+
+    /// Cancels every live run in the core (so nothing retries or starts), which
+    /// fires the token of every in-flight attempt.
+    fn begin_stop(&mut self) {
+        if self.stopping {
+            return;
+        }
+        for run_id in self.core.live_run_ids() {
+            let _ = self.feed(Input::Cancel { run_id });
+        }
+        self.stopping = true;
     }
 
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Quiesce(q) => self.quiescers.push(q),
+            Command::Shutdown(r) => {
+                self.stop_replies.push(r);
+                self.begin_stop();
+            }
+            Command::Input { reply, .. } if self.stopping => {
+                let _ = reply.send(Err(CoreError::ShuttingDown));
+            }
             Command::Input {
                 input,
                 waiter,

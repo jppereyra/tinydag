@@ -27,6 +27,7 @@ pub(crate) enum MockBehavior {
 pub(crate) struct MockExecutor {
     behaviors: HashMap<NodeId, MockBehavior>,
     dispatched: Mutex<Vec<DispatchPayload>>,
+    cancelled: std::sync::atomic::AtomicUsize,
 }
 
 impl MockExecutor {
@@ -37,6 +38,11 @@ impl MockExecutor {
     pub(crate) fn with(mut self, node_id: &str, behavior: MockBehavior) -> Self {
         self.behaviors.insert(node_id.to_string(), behavior);
         self
+    }
+
+    /// How many `HangUntilCancelled` attempts saw their token fire.
+    pub(crate) fn cancelled(&self) -> usize {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Every payload received, in dispatch order.
@@ -72,6 +78,8 @@ impl Executor for MockExecutor {
             MockBehavior::HangUntilCancelled => {
                 let mut cancel = cancel;
                 cancel.cancelled().await;
+                self.cancelled
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(ExecutorError::Cancelled { node_id })
             }
             MockBehavior::Panic => panic!("mock executor panicked dispatching '{node_id}'"),
