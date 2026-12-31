@@ -1313,10 +1313,40 @@ mod tests {
     }
 
     /// Feeds one input and returns its effects (panics on error).
+    /// One input; its scheduling effects. The task verdicts (`TaskSucceeded` /
+    /// `TaskFailed`) are left out so these tests keep pinning scheduling;
+    /// `verdicts_are_emitted_only_for_accepted_terminals` pins the verdicts.
     fn step(c: &mut Core, i: Input, now: i64) -> Vec<Effect> {
+        step_all(c, i, now)
+            .into_iter()
+            .filter(|e| !matches!(e, Effect::TaskSucceeded { .. } | Effect::TaskFailed { .. }))
+            .collect()
+    }
+
+    fn step_all(c: &mut Core, i: Input, now: i64) -> Vec<Effect> {
         let mut fx = Vec::new();
         c.handle(i, now, &mut fx).unwrap();
         fx
+    }
+
+    /// 6a / Livia 094: a verdict comes before the run's finish, and a duplicate
+    /// terminal gets none.
+    #[test]
+    fn verdicts_are_emitted_only_for_accepted_terminals() {
+        let mut c = retry_core(2, 0, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        let fx = step_all(&mut c, fail(d.1, d.2), 11);
+        assert!(matches!(
+            fx[0],
+            Effect::TaskFailed { node: 0, attempt, error: error_code::FAILED, .. } if attempt == d.2
+        ));
+        let d2 = dispatched(&fx)[0];
+        let mut late = Vec::new();
+        let _ = c.handle(fail(d.1, d.2), 12, &mut late); // stale or duplicate
+        assert!(late.is_empty(), "a late terminal: no verdict");
+        let fx = step_all(&mut c, ok(d2.1, d2.2, 0), 13);
+        assert!(matches!(fx[0], Effect::TaskSucceeded { node: 0, attempt, .. } if attempt == d2.2));
+        assert!(matches!(fx.last(), Some(Effect::RunFinished { .. })));
     }
 
     /// Finishes a one-node run by succeeding its only task.
