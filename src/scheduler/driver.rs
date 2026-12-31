@@ -419,6 +419,10 @@ impl Driver {
                 },
             },
         };
+        let held = match result {
+            Ok(out) => Held::Ok(out),
+            Err(e) => Held::Err(e),
+        };
         self.feed_report(owner, held, input);
     }
 
