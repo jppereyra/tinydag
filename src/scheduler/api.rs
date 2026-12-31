@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 use super::clock::{Clock, SystemClock};
-use super::core::{Core, CoreError, Input, Limits, RunOutcome};
+use super::core::{Core, CoreError, Input, Limits};
 use super::driver::{self, DriverHandle};
 use super::tables::Caps;
 use crate::dag::DagDef;
@@ -171,12 +171,14 @@ impl Scheduler {
     }
 }
 
+pub use super::core::RunOutcome;
+pub use super::driver::{FailureCause, RunResult, TaskFailure};
 pub use super::events::{Event, RunId};
 
 /// One triggered run.
 pub struct RunHandle {
     run_id: RunId,
-    done: oneshot::Receiver<RunOutcome>,
+    done: oneshot::Receiver<RunResult>,
 }
 
 impl RunHandle {
@@ -186,7 +188,7 @@ impl RunHandle {
 
     /// Waits for the run to finish. `None` if the scheduler stopped first. A run
     /// with a stuck attempt (see [`Stats::stuck_attempts`]) never finishes.
-    pub async fn wait(self) -> Option<RunOutcome> {
+    pub async fn wait(self) -> Option<RunResult> {
         self.done.await.ok()
     }
 }
@@ -234,6 +236,10 @@ mod tests {
     }
 
     async fn wait(run: RunHandle) -> Option<RunOutcome> {
+        full(run).await.map(|r| r.outcome)
+    }
+
+    async fn full(run: RunHandle) -> Option<RunResult> {
         tokio::time::timeout(Duration::from_secs(10), run.wait())
             .await
             .expect("run finished in time")
@@ -517,5 +523,121 @@ mod tests {
         s.drain().await;
         closed(rx).await;
         closed(s.subscribe()).await;
+    }
+
+    /// 6a: the result carries each node's outputs.
+    #[tokio::test]
+    async fn the_result_has_outputs_by_node() {
+        let out = std::collections::HashMap::from([("n".to_string(), serde_json::json!(7))]);
+        let s = scheduler(MockExecutor::new().with("a", MockBehavior::Succeed(out))).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+        assert!(r.first_failure.is_none());
+        assert_eq!(r.outputs["a"].outputs["n"], serde_json::json!(7));
+        assert!(r.outputs.contains_key("b"));
+    }
+
+    /// 6a + Livia 089: the first failure keeps the executor's own error, and
+    /// nothing is left behind once runs finish.
+    #[tokio::test]
+    async fn the_first_failure_keeps_the_executor_error_and_nothing_leaks() {
+        let s = scheduler(MockExecutor::new().with("a", MockBehavior::Fail { code: 3 })).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+            assert_eq!(r.outcome, RunOutcome::Failed);
+            let f = r.first_failure.expect("a failure");
+            assert_eq!(f.node_id, "a");
+            assert!(matches!(
+                f.cause,
+                FailureCause::Executor(crate::executor::ExecutorError::TaskFailed { code: 3, .. })
+            ));
+            assert!(!r.outputs.contains_key("b"));
+        }
+        s.quiesce().await;
+        let pending = || {
+            s.driver
+                .stats()
+                .pending_results
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(pending(), 0);
+        // A cancelled run's partial result goes too.
+        let (h, mock) = hanging().await;
+        let run = h.trigger("d").await.unwrap();
+        started(&mock).await;
+        h.cancel(run.run_id()).await.unwrap();
+        let r = full(run).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Cancelled);
+        assert!(r.first_failure.is_none(), "a stop is not a failure");
+        h.quiesce().await;
+        assert_eq!(
+            h.driver
+                .stats()
+                .pending_results
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    /// Livia 094: a success that arrives after the deadline is a timeout. No
+    /// TaskSucceeded event, no outputs, and the cause says TimedOut.
+    #[tokio::test]
+    async fn a_late_success_after_the_deadline_is_a_timeout() {
+        let mock = Arc::new(MockExecutor::new().with("t", MockBehavior::SucceedWhenCancelled));
+        let clock = Arc::new(TestClock::new(1_000));
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(clock.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut d = dag("d", &["t"], &[]);
+        d.nodes[0].timeout_secs = Some(1);
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let mut events = s.subscribe();
+        let run = s.trigger("d").await.unwrap();
+        started(&mock).await;
+        clock.advance(2_000);
+        let r = full(run).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Failed);
+        assert!(r.outputs.is_empty(), "the late success is not an output");
+        let f = r.first_failure.expect("a cause");
+        assert_eq!(f.node_id, "t");
+        assert!(matches!(f.cause, FailureCause::TimedOut));
+        let mut seen = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            seen.push(e);
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, Event::TaskSucceeded { .. }))
+        );
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            Event::TaskFailed { code, .. } if *code == crate::scheduler::core::error_code::TIMED_OUT
+        )));
+    }
+
+    /// Livia 094: a run that succeeds after a retry has no first_failure.
+    #[tokio::test]
+    async fn success_after_a_retry_has_no_first_failure() {
+        let s =
+            scheduler(MockExecutor::new().with("r", MockBehavior::FailFirst { times: 1, code: 1 }))
+                .await;
+        let mut d = dag("d", &["r"], &[]);
+        d.nodes[0].retry.max_attempts = 2;
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+        assert!(r.first_failure.is_none());
+        assert!(r.outputs.contains_key("r"));
     }
 }
