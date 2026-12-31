@@ -80,6 +80,8 @@ pub mod error_code {
     pub const DUPLICATE_OUTPUT: u8 = 4;
 
     /// Whether a failure with this code may use the node's remaining attempts.
+    /// A new code for a permanent failure (one that retrying can't fix) must be
+    /// listed here, or it will burn the node's attempts.
     pub fn is_retryable(code: u8) -> bool {
         code != DUPLICATE_OUTPUT
     }
