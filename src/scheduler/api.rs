@@ -269,11 +269,23 @@ mod tests {
         (s, mock)
     }
 
+    /// Waits until the hanging attempt has reached the executor. (Not `quiesce`: it
+    /// waits for in-flight attempts, and this one only ends when cancelled.)
+    async fn started(mock: &MockExecutor) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while mock.dispatch_order().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the attempt was dispatched");
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_runs_and_waits_for_attempts() {
         let (s, mock) = hanging().await;
         let run = s.trigger("d").await.unwrap();
-        s.quiesce().await;
+        started(&mock).await;
         // An attempt is running. Shutdown fires its token and waits for its report.
         tokio::time::timeout(Duration::from_secs(10), s.shutdown())
             .await
@@ -289,7 +301,7 @@ mod tests {
     async fn dropping_the_scheduler_cancels_running_attempts() {
         let (s, mock) = hanging().await;
         let run = s.trigger("d").await.unwrap();
-        s.quiesce().await;
+        started(&mock).await;
         drop(s);
         assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
         assert_eq!(mock.cancelled(), 1, "the token fired");
