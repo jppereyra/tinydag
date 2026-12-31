@@ -382,17 +382,12 @@ impl Driver {
             Err(join) if join.is_panic() && self.executor.panics_are_contained() => {
                 let message = panic_message(join.into_panic());
                 tracing::error!(%message, "executor future panicked; failing the attempt");
-                self.reported =
-                    owner.map(|(run_id, _, node_id)| (run_id, node_id, Held::Panic(message)));
                 let input = Input::TaskFailed {
                     task,
                     attempt,
                     error: error_code::PANICKED,
                 };
-                if self.feed(input) == Err(CoreError::StaleTask) {
-                    self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
-                }
-                self.reported = None;
+                self.feed_report(owner, Held::Panic(message), input);
                 return;
             }
             Err(join) => {
@@ -424,12 +419,12 @@ impl Driver {
                 },
             },
         };
-        // Held while the input is fed; `apply` commits it only if the core
-        // accepts the report (see `reported`).
-        let held = match result {
-            Ok(out) => Held::Ok(out),
-            Err(e) => Held::Err(e),
-        };
+        self.feed_report(owner, held, input);
+    }
+
+    /// Feeds one report's input with its data held (see `reported`): `apply`
+    /// commits the data only if the core accepts the report.
+    fn feed_report(&mut self, owner: Option<([u8; 16], u16, String)>, held: Held, input: Input) {
         self.reported = owner.map(|(run_id, _, node_id)| (run_id, node_id, held));
         if self.feed(input) == Err(CoreError::StaleTask) {
             self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
@@ -791,5 +786,20 @@ mod tests {
         clock.advance(3_600_000);
         assert_eq!(outcome(done).await, RunOutcome::Failed);
         assert_eq!(mock.dispatch_order().len(), 2, "one retry ran");
+    }
+
+    /// Livia 104: every kind of panic payload gives a message.
+    #[test]
+    fn panic_message_reads_every_payload_kind() {
+        let catch = |f: fn()| std::panic::catch_unwind(f).unwrap_err();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {})); // keep test output quiet
+        let formatted = catch(|| panic!("{}", 1));
+        let literal = catch(|| panic!("lit"));
+        let other = catch(|| std::panic::panic_any(5));
+        std::panic::set_hook(prev);
+        assert_eq!(super::panic_message(formatted), "1");
+        assert_eq!(super::panic_message(literal), "lit");
+        assert_eq!(super::panic_message(other), "non-string panic payload");
     }
 }
