@@ -117,15 +117,15 @@ impl Scheduler {
 
     /// Starts (or queues) a manual run of `dag_id`.
     pub async fn trigger(&self, dag_id: &str) -> Result<RunHandle, CoreError> {
-        let run_id = *uuid::Uuid::new_v4().as_bytes();
-        let done = self.driver.trigger(dag_id, run_id).await?;
+        let run_id = RunId(*uuid::Uuid::new_v4().as_bytes());
+        let done = self.driver.trigger(dag_id, run_id.0).await?;
         Ok(RunHandle { run_id, done })
     }
 
     /// Stops a queued or running run. It finishes as `Cancelled` once its
     /// in-flight tasks have stopped.
-    pub async fn cancel(&self, run_id: [u8; 16]) -> Result<(), CoreError> {
-        self.driver.input(Input::Cancel { run_id }).await
+    pub async fn cancel(&self, run_id: RunId) -> Result<(), CoreError> {
+        self.driver.input(Input::Cancel { run_id: run_id.0 }).await
     }
 
     /// Returns once nothing is queued or running (armed timers don't count).
@@ -162,16 +162,32 @@ impl Scheduler {
     }
 }
 
+/// A run's id. `Display` gives 32 lowercase hex digits, as in
+/// `RunContext::run_id`; `cancel` takes it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RunId([u8; 16]);
+
+impl RunId {
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
 /// One triggered run.
 pub struct RunHandle {
-    pub run_id: [u8; 16],
+    run_id: RunId,
     done: oneshot::Receiver<RunOutcome>,
 }
 
 impl RunHandle {
-    /// The run id as 32 lowercase hex digits (as in `RunContext::run_id`).
-    pub fn id(&self) -> String {
-        self.run_id.iter().map(|b| format!("{b:02x}")).collect()
+    pub fn run_id(&self) -> RunId {
+        self.run_id
     }
 
     /// Waits for the run to finish. `None` if the scheduler stopped first. A run
@@ -236,7 +252,12 @@ mod tests {
             .await
             .unwrap();
         let run = s.trigger("d").await.unwrap();
-        assert_eq!(run.id().len(), 32);
+        let id = run.run_id().to_string();
+        assert_eq!(id.len(), 32);
+        assert!(
+            id.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
         assert_eq!(
             s.stats(),
@@ -261,7 +282,7 @@ mod tests {
         let s = scheduler(MockExecutor::new().with("h", MockBehavior::HangUntilCancelled)).await;
         s.register(dag("d", &["h"], &[])).await.unwrap();
         let run = s.trigger("d").await.unwrap();
-        s.cancel(run.run_id).await.unwrap();
+        s.cancel(run.run_id()).await.unwrap();
         assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
     }
 
@@ -348,7 +369,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!drain.is_finished());
         assert_eq!(s.trigger("d").await.err(), Some(CoreError::ShuttingDown));
-        s.cancel(run.run_id).await.unwrap();
+        s.cancel(run.run_id()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), drain)
             .await
             .expect("drain returned after cancel")
