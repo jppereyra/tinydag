@@ -19,6 +19,11 @@ pub(crate) enum MockBehavior {
     Panic,
     /// Runs until cancelled, then reports `Cancelled`.
     HangUntilCancelled,
+    /// Fails with `code` on the first `times` dispatches of the node, then succeeds.
+    FailFirst {
+        times: usize,
+        code: i32,
+    },
 }
 
 /// An in-memory [`Executor`] that records every dispatch and answers from a
@@ -68,7 +73,12 @@ impl Executor for MockExecutor {
             .get(&node_id)
             .cloned()
             .unwrap_or_else(|| MockBehavior::Succeed(HashMap::new()));
-        self.dispatched.lock().unwrap().push(payload);
+        let earlier = {
+            let mut d = self.dispatched.lock().unwrap();
+            let n = d.iter().filter(|p| p.node_id == node_id).count();
+            d.push(payload);
+            n
+        };
         match behavior {
             MockBehavior::Succeed(outputs) => Ok(TaskOutcome {
                 node_id,
@@ -82,6 +92,19 @@ impl Executor for MockExecutor {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err(ExecutorError::Cancelled { node_id })
             }
+            MockBehavior::FailFirst { times, code } if earlier < times => {
+                Err(ExecutorError::TaskFailed {
+                    node_id,
+                    kind: FailureKind::TaskFailed,
+                    code,
+                    message: format!("mock failure (exit {code})"),
+                })
+            }
+            MockBehavior::FailFirst { .. } => Ok(TaskOutcome {
+                node_id,
+                outputs: HashMap::new(),
+                exit_code: Some(0),
+            }),
             MockBehavior::Panic => panic!("mock executor panicked dispatching '{node_id}'"),
             MockBehavior::Fail { code } => Err(ExecutorError::TaskFailed {
                 node_id,

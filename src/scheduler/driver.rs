@@ -112,7 +112,8 @@ impl DriverHandle {
 
     /// Drain: refuses new inputs except `Cancel` (`ShuttingDown`), lets every
     /// live run finish (retries and timers included), then stops. A later
-    /// `shutdown` (or dropping every handle) turns it into an abort.
+    /// `shutdown` (or dropping every handle) turns it into an abort. Once the
+    /// driver has stopped, `drain` returns at once.
     pub async fn drain(&self) {
         let (tx, rx) = oneshot::channel();
         if self.tx.send(Command::Drain(tx)).is_ok() {
@@ -210,6 +211,8 @@ impl Driver {
                 },
                 Some(report) = reports.recv() => self.report(report),
                 () = clock.sleep_until_ms(due.unwrap_or(i64::MAX)), if due.is_some() => {
+                    // TODO(drain): when schedules land, a Tick that starts new runs
+                    // must check `draining`, or a drain never ends.
                     let _ = self.feed(Input::Tick);
                 }
             }
