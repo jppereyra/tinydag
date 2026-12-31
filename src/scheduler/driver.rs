@@ -59,6 +59,16 @@ pub enum FailureCause {
     Unbuildable(CoreError),
     /// The attempt passed its deadline (whatever it reported afterwards).
     TimedOut,
+    /// The executor's future panicked (with its message); the executor promised
+    /// that leaves no processes behind. Never retried.
+    Panicked(String),
+}
+
+/// A report held while it's fed (see `Driver::reported`).
+enum Held {
+    Ok(TaskOutcome),
+    Err(ExecutorError),
+    Panic(String),
 }
 
 /// A run's result so far; handed over at `RunFinished`.
@@ -243,7 +253,7 @@ struct Driver {
     /// The report being fed, if any. Its data is committed only when the core
     /// accepts it (a `TaskSucceeded` / `TaskFailed` effect), so late and
     /// duplicate reports leave no trace.
-    reported: Option<([u8; 16], String, Result<TaskOutcome, ExecutorError>)>,
+    reported: Option<([u8; 16], String, Held)>,
     quiescers: Vec<oneshot::Sender<()>>,
     /// Inputs produced while applying effects, fed right after.
     follow_ups: VecDeque<Input>,
@@ -369,6 +379,22 @@ impl Driver {
         let (task, attempt) = (r.task, r.attempt);
         let owner = self.attempts.remove(&key(task, attempt));
         let result = match r.result {
+            Err(join) if join.is_panic() && self.executor.panics_are_contained() => {
+                let message = panic_message(join.into_panic());
+                tracing::error!(%message, "executor future panicked; failing the attempt");
+                self.reported =
+                    owner.map(|(run_id, _, node_id)| (run_id, node_id, Held::Panic(message)));
+                let input = Input::TaskFailed {
+                    task,
+                    attempt,
+                    error: error_code::PANICKED,
+                };
+                if self.feed(input) == Err(CoreError::StaleTask) {
+                    self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
+                }
+                self.reported = None;
+                return;
+            }
             Err(join) => {
                 // No terminal: nothing proves the attempt's processes are gone.
                 self.stats.panics_leaked.fetch_add(1, Ordering::Relaxed);
@@ -400,7 +426,11 @@ impl Driver {
         };
         // Held while the input is fed; `apply` commits it only if the core
         // accepts the report (see `reported`).
-        self.reported = owner.map(|(run_id, _, node_id)| (run_id, node_id, result));
+        let held = match result {
+            Ok(out) => Held::Ok(out),
+            Err(e) => Held::Err(e),
+        };
+        self.reported = owner.map(|(run_id, _, node_id)| (run_id, node_id, held));
         if self.feed(input) == Err(CoreError::StaleTask) {
             self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
         }
@@ -444,7 +474,7 @@ impl Driver {
                 }
             }
             Effect::TaskSucceeded { run_id, .. } => {
-                if let Some((r, node_id, Ok(out))) = self.reported.take()
+                if let Some((r, node_id, Held::Ok(out))) = self.reported.take()
                     && r == run_id
                     && let Some(partial) = self.results.get_mut(&run_id)
                 {
@@ -457,8 +487,9 @@ impl Driver {
                 };
                 let cause = match result {
                     _ if error == error_code::TIMED_OUT => FailureCause::TimedOut,
-                    Err(e) => FailureCause::Executor(e),
-                    Ok(_) => return, // unreachable: a success fails only by deadline
+                    Held::Panic(m) => FailureCause::Panicked(m),
+                    Held::Err(e) => FailureCause::Executor(e),
+                    Held::Ok(_) => return, // unreachable: a success fails only by deadline
                 };
                 if r == run_id
                     && let Some(partial) = self.results.get_mut(&run_id)
@@ -529,6 +560,17 @@ impl Driver {
                 result,
             });
         });
+    }
+}
+
+/// The text of a panic payload (`&str` or `String`), or a placeholder.
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(p) => p.downcast_ref::<&str>().map_or_else(
+            || "non-string panic payload".to_string(),
+            |s| (*s).to_string(),
+        ),
     }
 }
 
@@ -633,10 +675,13 @@ mod tests {
         assert_eq!(h.stats().late_reports.load(Ordering::Relaxed), 0);
     }
 
-    /// Pin 2 (per 053): a panic is counted, its slot stays held, the driver keeps going.
+    /// Pin 2 (per 053): with an executor that doesn't contain panics, a panic is
+    /// counted, its slot stays held, the driver keeps going.
     #[tokio::test]
     async fn a_panicking_executor_leaks_its_slot_and_the_driver_survives() {
-        let mock = MockExecutor::new().with("boom", MockBehavior::Panic);
+        let mock = MockExecutor::new()
+            .with("boom", MockBehavior::Panic)
+            .with_leaky_panics();
         let (h, _, _) = start(mock);
         h.input(Input::Register(dag("p", &[("boom", &[], &[])], &[])))
             .await

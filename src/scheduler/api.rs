@@ -288,7 +288,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_stuck_attempt_shows_in_stats() {
-        let s = scheduler(MockExecutor::new().with("p", MockBehavior::Panic)).await;
+        let mock = MockExecutor::new().with("p", MockBehavior::Panic);
+        let s = scheduler(mock.with_leaky_panics()).await;
         s.register(dag("d", &["p"], &[])).await.unwrap();
         let _run = s.trigger("d").await.unwrap();
         s.quiesce().await;
@@ -664,5 +665,36 @@ mod tests {
             }
             assert_eq!(wins, 1, "round {round}");
         }
+    }
+
+    /// Sibilla 090 + 102: with an executor that contains panics, a panic fails
+    /// the run as Panicked, once, whatever the retry policy says.
+    #[tokio::test]
+    async fn a_contained_panic_fails_the_run_once_and_is_not_retried() {
+        let mock = Arc::new(MockExecutor::new().with("p", MockBehavior::Panic));
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(Arc::new(TestClock::new(1_000)))
+            .build()
+            .await
+            .unwrap();
+        let mut d = dag("d", &["p", "after"], &[("p", "after")]);
+        d.nodes[0].retry.max_attempts = 3;
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Failed);
+        let f = r.first_failure.expect("a cause");
+        assert_eq!(f.node_id, "p");
+        assert!(
+            matches!(&f.cause, FailureCause::Panicked(m) if m.contains("mock executor panicked")),
+            "{:?}",
+            f.cause
+        );
+        assert_eq!(
+            mock.dispatch_order(),
+            vec!["p".to_string()],
+            "no retry, no successor"
+        );
+        assert_eq!(s.stats().stuck_attempts, 0);
     }
 }

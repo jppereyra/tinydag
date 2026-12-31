@@ -175,6 +175,15 @@ pub trait Executor: Send + Sync + 'static {
         cancel: CancelToken,
     ) -> Result<TaskOutcome, ExecutorError>;
 
+    /// True if a panic of [`Executor::execute`] proves the attempt's processes
+    /// are gone, on every unwind path (none were started, or the implementation
+    /// reaps them before the panic propagates). The scheduler then fails the
+    /// attempt as panicked; otherwise it keeps the attempt's slot held, since
+    /// nothing proves two copies can't run. Default: `false`.
+    fn panics_are_contained(&self) -> bool {
+        false
+    }
+
     /// [`Executor::execute`] for callers that never cancel.
     async fn dispatch(&self, payload: DispatchPayload) -> Result<TaskOutcome, ExecutorError> {
         self.execute(payload, CancelToken::never()).await

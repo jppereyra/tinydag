@@ -36,6 +36,8 @@ pub(crate) struct MockExecutor {
     behaviors: HashMap<NodeId, MockBehavior>,
     dispatched: Mutex<Vec<DispatchPayload>>,
     cancelled: std::sync::atomic::AtomicUsize,
+    /// Claim panics are *not* contained, to exercise the stuck-slot path.
+    leaky_panics: bool,
 }
 
 impl MockExecutor {
@@ -45,6 +47,12 @@ impl MockExecutor {
 
     pub(crate) fn with(mut self, node_id: &str, behavior: MockBehavior) -> Self {
         self.behaviors.insert(node_id.to_string(), behavior);
+        self
+    }
+
+    /// Pretend a panic may leave processes behind (`panics_are_contained` = false).
+    pub(crate) fn with_leaky_panics(mut self) -> Self {
+        self.leaky_panics = true;
         self
     }
 
@@ -65,6 +73,11 @@ impl MockExecutor {
 
 #[async_trait]
 impl Executor for MockExecutor {
+    /// The mock starts no processes, so a panic leaves nothing running.
+    fn panics_are_contained(&self) -> bool {
+        !self.leaky_panics
+    }
+
     async fn execute(
         &self,
         payload: DispatchPayload,
