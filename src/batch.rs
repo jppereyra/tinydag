@@ -222,7 +222,9 @@ pub async fn run_batch(
                     summary.task_failed += 1;
                 }
                 let error = match e {
-                    RunError::TaskFailed { .. } | RunError::TaskPanicked { .. } => e.to_string(),
+                    RunError::TaskFailed { .. }
+                    | RunError::TaskPanicked { .. }
+                    | RunError::Rejected { .. } => e.to_string(),
                     RunError::DuplicateOutput {
                         node_id,
                         output_name,
@@ -248,7 +250,9 @@ fn is_internal(e: &RunError) -> bool {
             source,
             E::SpawnFailed { .. } | E::StdinFailed { .. } | E::OperatorBinaryNotFound { .. }
         ),
-        RunError::TaskPanicked { .. } | RunError::DuplicateOutput { .. } => true,
+        RunError::TaskPanicked { .. }
+        | RunError::DuplicateOutput { .. }
+        | RunError::Rejected { .. } => true,
     }
 }
 

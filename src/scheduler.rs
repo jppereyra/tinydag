@@ -17,14 +17,22 @@ pub mod timers;
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use tokio::sync::OnceCell;
 
 use crate::dag::DagDef;
-use crate::executor::Executor;
-use crate::runner::{RunConfig, RunError, RunOutcome, run};
+use crate::executor::{Executor, ExecutorError};
+use crate::runner::{RunError, RunOutcome};
 
+/// The v0.1 API over the new core ([`api::Scheduler`]). `new` and `register` stay
+/// sync and need no runtime: the registry here is the old API's (it rejects a
+/// taken `dag_id`, as before), and the core is built and fed on the first
+/// `trigger`, inside the runtime. A DAG is registered in the core by the first
+/// run that needs it; since a taken id is refused here, the core never sees two
+/// versions of one id.
 pub struct Scheduler {
     dags: DashMap<String, Arc<DagDef>>,
     executor: Arc<dyn Executor>,
+    core: Arc<OnceCell<api::Scheduler>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +52,7 @@ impl Scheduler {
         Self {
             dags: DashMap::new(),
             executor,
+            core: Arc::new(OnceCell::new()),
         }
     }
 
@@ -59,6 +68,7 @@ impl Scheduler {
     }
 
     /// Spawn a run task for `dag_id` and return a handle the caller can await.
+    /// Needs a tokio runtime. A run keeps going if the `Scheduler` is dropped.
     pub fn trigger(
         &self,
         dag_id: &str,
@@ -68,12 +78,84 @@ impl Scheduler {
             .get(dag_id)
             .ok_or_else(|| TriggerError::UnknownDag(dag_id.to_string()))?
             .clone();
-        let config = RunConfig {
-            dag,
-            executor: Arc::clone(&self.executor),
-        };
-        Ok(tokio::task::spawn(run(config)))
+        let (core, executor) = (Arc::clone(&self.core), Arc::clone(&self.executor));
+        Ok(tokio::task::spawn(async move {
+            let core = core
+                .get_or_try_init(|| api::SchedulerBuilder::new(executor).build())
+                .await
+                .map_err(|e| rejected(&e))?
+                .clone(); // the run holds the core: it outlives a dropped Scheduler
+            run_on(&core, &dag).await
+        }))
     }
+}
+
+fn rejected(e: &dyn std::fmt::Display) -> RunError {
+    RunError::Rejected {
+        message: e.to_string(),
+    }
+}
+
+/// One run of `dag` on the new core, mapped back to the v0.1 result types.
+async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunError> {
+    use self::core::CoreError;
+    match core.register(dag.clone()).await {
+        Ok(()) | Err(CoreError::DuplicateDagId(_)) => {} // registered by an earlier run
+        Err(e) => return Err(rejected(&e)),
+    }
+    let handle = core.trigger(dag.dag_id()).await.map_err(|e| rejected(&e))?;
+    let run_id = handle.run_id().to_string();
+    let result = handle
+        .wait()
+        .await
+        .ok_or_else(|| rejected(&"the scheduler stopped"))?;
+    let failure = match (result.outcome, result.first_failure) {
+        (api::RunOutcome::Succeeded, _) => {
+            // In DAG order, so it's stable; the old runner listed completion order.
+            let succeeded = dag
+                .nodes()
+                .iter()
+                .map(|n| n.id.clone())
+                .filter(|id| result.outputs.contains_key(id))
+                .collect();
+            return Ok(RunOutcome {
+                run_id,
+                dag_id: dag.dag_id().to_string(),
+                task_outcomes: result.outputs,
+                succeeded,
+            });
+        }
+        (_, Some(f)) => f,
+        (outcome, None) => return Err(rejected(&format!("run ended {outcome:?} without a cause"))),
+    };
+    let node_id = failure.node_id;
+    Err(match failure.cause {
+        api::FailureCause::Executor(source) => RunError::TaskFailed { node_id, source },
+        api::FailureCause::TimedOut => {
+            let timeout_secs = dag
+                .nodes()
+                .iter()
+                .find(|n| n.id == node_id)
+                .and_then(|n| n.timeout_secs)
+                .unwrap_or(0);
+            RunError::TaskFailed {
+                source: ExecutorError::TaskTimedOut {
+                    node_id: node_id.clone(),
+                    timeout_secs,
+                },
+                node_id,
+            }
+        }
+        api::FailureCause::Panicked(message) => RunError::TaskPanicked { node_id, message },
+        api::FailureCause::Unbuildable(CoreError::DuplicateOutput {
+            node_id,
+            output_name,
+        }) => RunError::DuplicateOutput {
+            node_id,
+            output_name,
+        },
+        api::FailureCause::Unbuildable(e) => rejected(&e),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -158,5 +240,50 @@ build(cfg, a)
         let handle = scheduler.trigger("test").unwrap();
         let err = handle.await.unwrap().unwrap_err();
         assert!(matches!(err, RunError::TaskFailed { ref node_id, .. } if node_id == "a"));
+    }
+
+    /// Livia 089: the sync calls work with no runtime around; the run itself
+    /// happens inside one.
+    #[test]
+    fn new_and_register_need_no_runtime() {
+        let executor: Arc<dyn Executor> = Arc::new(crate::testing::MockExecutor::new());
+        let scheduler = Scheduler::new(executor);
+        scheduler
+            .register(compile_dag(
+                r#"
+cfg = config(name="plain")
+a = bash_operator("a", cmd="true", inputs=[], outputs=[])
+build(cfg, a)
+"#,
+            ))
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = rt
+            .block_on(async { scheduler.trigger("plain").unwrap().await.unwrap() })
+            .unwrap();
+        assert_eq!(outcome.succeeded, vec!["a"]);
+        assert_eq!(outcome.run_id.len(), 32);
+    }
+
+    /// Two runs of one DAG: the second finds it already in the core.
+    #[tokio::test]
+    async fn a_dag_runs_twice() {
+        let scheduler = Scheduler::new(Arc::new(crate::testing::MockExecutor::new()));
+        scheduler
+            .register(compile_dag(
+                r#"
+cfg = config(name="twice")
+a = bash_operator("a", cmd="true", inputs=[], outputs=[])
+build(cfg, a)
+"#,
+            ))
+            .unwrap();
+        for _ in 0..2 {
+            let outcome = scheduler.trigger("twice").unwrap().await.unwrap().unwrap();
+            assert_eq!(outcome.succeeded, vec!["a"]);
+        }
     }
 }
