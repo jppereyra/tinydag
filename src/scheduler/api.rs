@@ -434,8 +434,9 @@ mod tests {
         while let Ok(e) = events.try_recv() {
             seen.push(e);
         }
-        assert_eq!(seen.first(), Some(&Event::RunQueued { run_id }));
-        assert!(seen.contains(&Event::RunStarted { run_id }));
+        // Capacity is free, so the run starts at once: no RunQueued.
+        assert_eq!(seen.first(), Some(&Event::RunStarted { run_id }));
+        assert!(!seen.contains(&Event::RunQueued { run_id }));
         let dispatched: Vec<u16> = seen
             .iter()
             .filter_map(|e| match e {
@@ -463,8 +464,9 @@ mod tests {
         let s = scheduler(MockExecutor::new()).await;
         s.register(dag("d", &["a"], &[])).await.unwrap();
         let mut events = s.subscribe();
-        // Each run emits 4 events; enough runs overflow the buffer.
-        let runs = crate::scheduler::events::CAPACITY / 4 + 10;
+        // A one-node run emits 3 events (started, dispatched, finished), so
+        // CAPACITY runs overflow the buffer whatever the exact count.
+        let runs = crate::scheduler::events::CAPACITY;
         for _ in 0..runs {
             let run = s.trigger("d").await.unwrap();
             assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
