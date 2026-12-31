@@ -1,0 +1,261 @@
+//! The public face of the new scheduler (design/09 §Public API), first slice:
+//! build one, register DAGs, trigger runs and wait for them, cancel, quiesce, and
+//! read counters. Shutdown and the event stream come next.
+//!
+//! ```ignore
+//! let s = SchedulerBuilder::new(executor).build().await?;
+//! s.register(dag).await?;
+//! let run = s.trigger("etl").await?;
+//! let outcome = run.wait().await;
+//! ```
+
+use std::io;
+use std::sync::Arc;
+
+use tokio::sync::oneshot;
+
+use super::clock::{Clock, SystemClock};
+use super::core::{Core, CoreError, Input, Limits, RunOutcome};
+use super::driver::{self, DriverHandle};
+use super::tables::Caps;
+use crate::dag::DagDef;
+use crate::executor::Executor;
+
+/// Configures and starts a [`Scheduler`].
+pub struct SchedulerBuilder {
+    executor: Arc<dyn Executor>,
+    clock: Arc<dyn Clock>,
+    caps: Caps,
+    max_dispatched: Option<u32>,
+}
+
+impl SchedulerBuilder {
+    /// Wall-clock time, room for 64 pipelines, 256 live runs and 8192 task rows,
+    /// and no cap on concurrently dispatched tasks.
+    pub fn new(executor: Arc<dyn Executor>) -> Self {
+        Self {
+            executor,
+            clock: Arc::new(SystemClock),
+            caps: Caps {
+                pipe: 64,
+                dag: 64,
+                run: 256,
+                task: 8192,
+            },
+            max_dispatched: None,
+        }
+    }
+
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Table sizes (fixed for the scheduler's life).
+    pub fn caps(mut self, caps: Caps) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    /// At most `n` tasks dispatched at once, across all runs.
+    pub fn max_dispatched(mut self, n: u32) -> Self {
+        self.max_dispatched = Some(n);
+        self
+    }
+
+    /// Starts the scheduler's driver task. Needs a tokio runtime.
+    pub async fn build(self) -> io::Result<Scheduler> {
+        let core = Core::new(self.caps)?;
+        let driver = driver::spawn(core, self.executor, self.clock);
+        if let Some(slots) = self.max_dispatched {
+            driver
+                .input(Input::SetBudget { slots })
+                .await
+                .expect("SetBudget never fails");
+        }
+        Ok(Scheduler { driver })
+    }
+}
+
+/// A running scheduler. Cheap to clone; it stops when the last clone is dropped.
+#[derive(Clone)]
+pub struct Scheduler {
+    driver: DriverHandle,
+}
+
+/// Counters for things that need a human's attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stats {
+    /// Attempts whose executor panicked. Each holds its dispatch slot, and its run
+    /// stays unfinished until a restart: nothing proves its processes are gone.
+    pub stuck_attempts: u64,
+    /// Process groups that took longer than the kill limit to disappear.
+    pub cancel_overruns: u64,
+    /// Executor reports for attempts the core had already written off.
+    pub late_reports: u64,
+}
+
+impl Scheduler {
+    pub async fn register(&self, dag: DagDef) -> Result<(), CoreError> {
+        self.driver.input(Input::Register(Arc::new(dag))).await
+    }
+
+    pub async fn set_limits(&self, dag_id: &str, limits: Limits) -> Result<(), CoreError> {
+        self.driver
+            .input(Input::SetLimits {
+                dag_id: dag_id.to_string(),
+                limits,
+            })
+            .await
+    }
+
+    /// Starts (or queues) a manual run of `dag_id`.
+    pub async fn trigger(&self, dag_id: &str) -> Result<RunHandle, CoreError> {
+        let run_id = *uuid::Uuid::new_v4().as_bytes();
+        let done = self.driver.trigger(dag_id, run_id).await?;
+        Ok(RunHandle { run_id, done })
+    }
+
+    /// Stops a queued or running run. It finishes as `Cancelled` once its
+    /// in-flight tasks have stopped.
+    pub async fn cancel(&self, run_id: [u8; 16]) -> Result<(), CoreError> {
+        self.driver.input(Input::Cancel { run_id }).await
+    }
+
+    /// Returns once nothing is queued or running (armed timers don't count).
+    pub async fn quiesce(&self) {
+        self.driver.quiesce().await;
+    }
+
+    pub fn stats(&self) -> Stats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let d = self.driver.stats();
+        Stats {
+            stuck_attempts: d.panics_leaked.load(Relaxed),
+            cancel_overruns: crate::executor::cancel_overruns(),
+            late_reports: d.late_reports.load(Relaxed),
+        }
+    }
+}
+
+/// One triggered run.
+pub struct RunHandle {
+    pub run_id: [u8; 16],
+    done: oneshot::Receiver<RunOutcome>,
+}
+
+impl RunHandle {
+    /// The run id as 32 lowercase hex digits (as in `RunContext::run_id`).
+    pub fn id(&self) -> String {
+        self.run_id.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Waits for the run to finish. `None` if the scheduler stopped first. A run
+    /// with a stuck attempt (see [`Stats::stuck_attempts`]) never finishes.
+    pub async fn wait(self) -> Option<RunOutcome> {
+        self.done.await.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::dag::{Edge, Node};
+    use crate::scheduler::clock::TestClock;
+    use crate::testing::{MockBehavior, MockExecutor};
+
+    fn dag(id: &str, nodes: &[&str], edges: &[(&str, &str)]) -> DagDef {
+        let mut d = DagDef::new(id);
+        d.nodes = nodes
+            .iter()
+            .map(|n| Node {
+                id: (*n).to_string(),
+                task_ref: crate::operators::TaskRef::stub(),
+                retry: Default::default(),
+                timeout_secs: None,
+                inputs: vec![],
+                outputs: vec![],
+            })
+            .collect();
+        d.edges = edges
+            .iter()
+            .map(|(f, t)| Edge {
+                from: (*f).to_string(),
+                to: (*t).to_string(),
+            })
+            .collect();
+        d.version_hash = d.compute_version_hash();
+        d
+    }
+
+    async fn scheduler(mock: MockExecutor) -> Scheduler {
+        SchedulerBuilder::new(Arc::new(mock))
+            .clock(Arc::new(TestClock::new(1_000)))
+            .max_dispatched(4)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    async fn wait(run: RunHandle) -> Option<RunOutcome> {
+        tokio::time::timeout(Duration::from_secs(10), run.wait())
+            .await
+            .expect("run finished in time")
+    }
+
+    #[tokio::test]
+    async fn trigger_and_wait() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        let run = s.trigger("d").await.unwrap();
+        assert_eq!(run.id().len(), 32);
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        assert_eq!(
+            s.stats(),
+            Stats {
+                cancel_overruns: s.stats().cancel_overruns,
+                ..Stats::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_dag_is_an_error() {
+        let s = scheduler(MockExecutor::new()).await;
+        assert_eq!(
+            s.trigger("nope").await.err(),
+            Some(CoreError::UnknownDag("nope".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_running_run() {
+        let s = scheduler(MockExecutor::new().with("h", MockBehavior::HangUntilCancelled)).await;
+        s.register(dag("d", &["h"], &[])).await.unwrap();
+        let run = s.trigger("d").await.unwrap();
+        s.cancel(run.run_id).await.unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_attempt_shows_in_stats() {
+        let s = scheduler(MockExecutor::new().with("p", MockBehavior::Panic)).await;
+        s.register(dag("d", &["p"], &[])).await.unwrap();
+        let _run = s.trigger("d").await.unwrap();
+        s.quiesce().await;
+        assert_eq!(s.stats().stuck_attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_after_the_scheduler_stops_is_none() {
+        let s = scheduler(MockExecutor::new().with("h", MockBehavior::HangUntilCancelled)).await;
+        s.register(dag("d", &["h"], &[])).await.unwrap();
+        let run = s.trigger("d").await.unwrap();
+        drop(s);
+        assert_eq!(wait(run).await, None);
+    }
+}
