@@ -222,9 +222,8 @@ impl Driver {
                     let _ = q.send(());
                 }
             }
-            let drained = self.draining
-                && self.follow_ups.is_empty()
-                && self.core.live_run_ids().is_empty();
+            let drained =
+                self.draining && self.follow_ups.is_empty() && self.core.live_run_ids().is_empty();
             if (self.stopping || drained) && self.in_flight.is_empty() {
                 for r in self.stop_replies.drain(..) {
                     let _ = r.send(());
