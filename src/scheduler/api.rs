@@ -1,6 +1,6 @@
 //! The public face of the new scheduler (design/09 §Public API), first slice:
 //! build one, register DAGs, trigger runs and wait for them, cancel, quiesce, and
-//! read counters, shut down. `Shutdown::Drain` and the event stream come next.
+//! read counters, shut down. The event stream comes next.
 //!
 //! ```ignore
 //! let s = SchedulerBuilder::new(executor).build().await?;
@@ -140,6 +140,14 @@ impl Scheduler {
     /// runtime is still running, so await this before the runtime exits.
     pub async fn shutdown(&self) {
         self.driver.shutdown().await;
+    }
+
+    /// Drain: refuses new calls except `cancel` (`ShuttingDown`), lets every
+    /// queued and running run finish, retries included, then stops. Never
+    /// returns while an attempt is stuck (see [`Stats::stuck_attempts`]); call
+    /// `shutdown` to turn a drain into an abort.
+    pub async fn drain(&self) {
+        self.driver.drain().await;
     }
 
     pub fn stats(&self) -> Stats {
@@ -312,5 +320,49 @@ mod tests {
         drop(s);
         assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
         assert_eq!(mock.cancelled(), 1, "the token fired");
+    }
+
+    #[tokio::test]
+    async fn drain_lets_runs_finish_and_refuses_new_ones() {
+        let s = scheduler(MockExecutor::new()).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        let run = s.trigger("d").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), s.drain())
+            .await
+            .expect("drain returned");
+        assert_eq!(wait(run).await, Some(RunOutcome::Succeeded));
+        assert_eq!(s.trigger("d").await.err(), Some(CoreError::ShuttingDown));
+    }
+
+    #[tokio::test]
+    async fn cancel_still_works_while_draining_and_shutdown_aborts_a_drain() {
+        let (s, mock) = hanging().await;
+        let run = s.trigger("d").await.unwrap();
+        started(&mock).await;
+        let drainer = s.clone();
+        let drain = tokio::spawn(async move { drainer.drain().await });
+        // The hanging attempt keeps the drain open.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!drain.is_finished());
+        assert_eq!(s.trigger("d").await.err(), Some(CoreError::ShuttingDown));
+        s.cancel(run.run_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), drain)
+            .await
+            .expect("drain returned after cancel")
+            .unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
+
+        let (s, mock) = hanging().await;
+        let run = s.trigger("d").await.unwrap();
+        started(&mock).await;
+        let drainer = s.clone();
+        let drain = tokio::spawn(async move { drainer.drain().await });
+        tokio::time::timeout(Duration::from_secs(10), s.shutdown())
+            .await
+            .expect("shutdown returned");
+        drain.await.unwrap();
+        assert_eq!(wait(run).await, Some(RunOutcome::Cancelled));
     }
 }

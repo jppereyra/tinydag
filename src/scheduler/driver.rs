@@ -41,6 +41,7 @@ enum Command {
     },
     Quiesce(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
+    Drain(oneshot::Sender<()>),
 }
 
 struct Report {
@@ -109,6 +110,16 @@ impl DriverHandle {
         }
     }
 
+    /// Drain: refuses new inputs except `Cancel` (`ShuttingDown`), lets every
+    /// live run finish (retries and timers included), then stops. A later
+    /// `shutdown` (or dropping every handle) turns it into an abort.
+    pub async fn drain(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Command::Drain(tx)).is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     pub fn stats(&self) -> &DriverStats {
         &self.stats
     }
@@ -143,6 +154,7 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         follow_ups: VecDeque::new(),
         stats: Arc::clone(&stats),
         stopping: false,
+        draining: false,
         stop_replies: Vec::new(),
     };
     tokio::spawn(driver.run(commands, reports));
@@ -170,6 +182,9 @@ struct Driver {
     /// Set by `Shutdown` or when every handle is dropped: no new inputs, exit once
     /// nothing is in flight.
     stopping: bool,
+    /// Set by `Drain`: no new inputs but `Cancel`; exit once no run is live and
+    /// nothing is in flight.
+    draining: bool,
     stop_replies: Vec<oneshot::Sender<()>>,
 }
 
@@ -207,7 +222,10 @@ impl Driver {
                     let _ = q.send(());
                 }
             }
-            if self.stopping && self.in_flight.is_empty() {
+            let drained = self.draining
+                && self.follow_ups.is_empty()
+                && self.core.live_run_ids().is_empty();
+            if (self.stopping || drained) && self.in_flight.is_empty() {
                 for r in self.stop_replies.drain(..) {
                     let _ = r.send(());
                 }
@@ -235,7 +253,16 @@ impl Driver {
                 self.stop_replies.push(r);
                 self.begin_stop();
             }
+            Command::Drain(r) => {
+                self.stop_replies.push(r);
+                self.draining = true;
+            }
             Command::Input { reply, .. } if self.stopping => {
+                let _ = reply.send(Err(CoreError::ShuttingDown));
+            }
+            Command::Input { input, reply, .. }
+                if self.draining && !matches!(input, Input::Cancel { .. }) =>
+            {
                 let _ = reply.send(Err(CoreError::ShuttingDown));
             }
             Command::Input {
