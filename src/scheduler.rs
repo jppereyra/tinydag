@@ -17,7 +17,9 @@ pub mod timers;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
+
+use self::tables::Caps;
 
 use crate::dag::DagDef;
 use crate::executor::{Executor, ExecutorError};
@@ -25,20 +27,33 @@ use crate::runner::{RunError, RunOutcome};
 
 /// The v0.1 API over the new core ([`api::Scheduler`]). `new` and `register` stay
 /// sync and need no runtime: the registry here is the old API's (it rejects a
-/// taken `dag_id`, as before), and the core is built and fed on the first
-/// `trigger`, inside the runtime. A DAG is registered in the core by the first
+/// taken `dag_id`, as before, and refuses more DAGs than the core has slots),
+/// and the core is built and fed on the first `trigger`, inside the runtime.
+/// If that runtime goes away, the core's driver stops with it; the next
+/// `trigger` builds a new core on its own runtime. A DAG is registered in the core by the first
 /// run that needs it; since a taken id is refused here, the core never sees two
 /// versions of one id.
 pub struct Scheduler {
     dags: DashMap<String, Arc<DagDef>>,
     executor: Arc<dyn Executor>,
-    core: Arc<OnceCell<api::Scheduler>>,
+    core: Arc<Mutex<Option<api::Scheduler>>>,
 }
+
+/// The wrapper's core. One pipeline and one DAG slot per registered DAG, so
+/// `batch` can register a large directory; `register` refuses past this.
+const CAPS: Caps = Caps {
+    pipe: 1024,
+    dag: 1024,
+    run: 256,
+    task: 8192,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegisterError {
     #[error("DAG '{0}' is already registered with the scheduler")]
     DuplicateDagId(String),
+    #[error("scheduler is full: no free pipeline or DAG slot for '{0}' (limit {limit})", limit = CAPS.dag)]
+    Full(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,14 +67,16 @@ impl Scheduler {
         Self {
             dags: DashMap::new(),
             executor,
-            core: Arc::new(OnceCell::new()),
+            core: Arc::new(Mutex::new(None)),
         }
     }
 
     /// Registers a DAG under its `dag_id`, which must not already be taken.
     pub fn register(&self, dag: DagDef) -> Result<(), RegisterError> {
+        let full = self.dags.len() >= CAPS.dag as usize;
         match self.dags.entry(dag.dag_id().to_string()) {
             dashmap::Entry::Occupied(e) => Err(RegisterError::DuplicateDagId(e.key().clone())),
+            dashmap::Entry::Vacant(e) if full => Err(RegisterError::Full(e.key().clone())),
             dashmap::Entry::Vacant(e) => {
                 e.insert(Arc::new(dag));
                 Ok(())
@@ -80,11 +97,22 @@ impl Scheduler {
             .clone();
         let (core, executor) = (Arc::clone(&self.core), Arc::clone(&self.executor));
         Ok(tokio::task::spawn(async move {
-            let core = core
-                .get_or_try_init(|| api::SchedulerBuilder::new(executor).build())
-                .await
-                .map_err(|e| rejected(&e))?
-                .clone(); // the run holds the core: it outlives a dropped Scheduler
+            let core = {
+                let mut slot = core.lock().await;
+                match slot.as_ref() {
+                    Some(c) if !c.is_stopped() => c.clone(),
+                    // First trigger, or the runtime that ran the old core is gone.
+                    _ => {
+                        let c = api::SchedulerBuilder::new(executor)
+                            .caps(CAPS)
+                            .build()
+                            .await
+                            .map_err(|e| rejected(&e))?;
+                        *slot = Some(c.clone());
+                        c
+                    }
+                }
+            }; // the run holds the core: it outlives a dropped Scheduler
             run_on(&core, &dag).await
         }))
     }
@@ -126,6 +154,8 @@ async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunEr
             });
         }
         (_, Some(f)) => f,
+        // Not expected: nothing here cancels a run. A Cancelled run (a shutdown
+        // from outside) would land here.
         (outcome, None) => return Err(rejected(&format!("run ended {outcome:?} without a cause"))),
     };
     let node_id = failure.node_id;
@@ -285,5 +315,45 @@ build(cfg, a)
             let outcome = scheduler.trigger("twice").unwrap().await.unwrap().unwrap();
             assert_eq!(outcome.succeeded, vec!["a"]);
         }
+    }
+
+    fn one_node(name: &str) -> DagDef {
+        compile_dag(&format!(
+            "cfg = config(name=\"{name}\")\na = bash_operator(\"a\", cmd=\"true\", inputs=[], outputs=[])\nbuild(cfg, a)\n"
+        ))
+    }
+
+    /// Livia 108 (1): a core whose runtime is gone is rebuilt on the next one.
+    #[test]
+    fn a_new_runtime_gets_a_new_core() {
+        let scheduler = Scheduler::new(Arc::new(crate::testing::MockExecutor::new()));
+        scheduler.register(one_node("rt")).unwrap();
+        for _ in 0..2 {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = rt
+                .block_on(async { scheduler.trigger("rt").unwrap().await.unwrap() })
+                .expect("runs on every runtime");
+            assert_eq!(outcome.succeeded, vec!["a"]);
+            drop(rt); // stops the core's driver
+        }
+    }
+
+    /// Livia 108 (2): past the core's slots, `register` refuses up front.
+    #[test]
+    fn register_refuses_more_dags_than_the_core_holds() {
+        let scheduler = Scheduler::new(Arc::new(crate::testing::MockExecutor::new()));
+        let dag = one_node("x");
+        for i in 0..CAPS.dag {
+            let mut d = dag.clone();
+            d.dag_id = format!("d{i}");
+            scheduler.register(d).unwrap();
+        }
+        let mut last = dag;
+        last.dag_id = "one-too-many".into();
+        let err = scheduler.register(last).unwrap_err();
+        assert!(matches!(err, RegisterError::Full(ref id) if id == "one-too-many"));
     }
 }
