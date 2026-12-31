@@ -152,6 +152,20 @@ pub enum Effect {
         attempt: u64,
         reason: CancelReason,
     },
+    /// The core accepted a success for this attempt (not a late or duplicate one).
+    TaskSucceeded {
+        run_id: [u8; 16],
+        node: u16,
+        attempt: u64,
+    },
+    /// The core accepted this attempt as failed with `error` (a retry may follow).
+    /// A late success after the deadline arrives here as `TIMED_OUT`.
+    TaskFailed {
+        run_id: [u8; 16],
+        node: u16,
+        attempt: u64,
+        error: u8,
+    },
     /// Start attempt `attempt` of node `node` of the run.
     Dispatch {
         run_id: [u8; 16],
@@ -631,6 +645,11 @@ impl Core {
         self.tables.task_mut(t).expect("live").state = TaskState::DONE;
         self.in_use -= 1;
         self.outputs.put(r.run_id, row.node, outputs);
+        effects.push(Effect::TaskSucceeded {
+            run_id: r.run_id,
+            node: row.node,
+            attempt: row.attempt,
+        });
         let plan = self.plans[r.dag as usize]
             .clone()
             .expect("live dag has a plan");
@@ -718,7 +737,16 @@ impl Core {
             .tables
             .handle_at(Table::Run, row.run)
             .expect("task's run is live");
-        let dag = self.tables.run(run).expect("live").dag;
+        let (dag, run_id) = {
+            let r = self.tables.run(run).expect("live");
+            (r.dag, r.run_id)
+        };
+        effects.push(Effect::TaskFailed {
+            run_id,
+            node: row.node,
+            attempt: row.attempt,
+            error,
+        });
         let (max_attempts, delay, _) = self.policy(dag, row.node);
         let tr = self.tables.task_mut(t).expect("live");
         tr.error = error;

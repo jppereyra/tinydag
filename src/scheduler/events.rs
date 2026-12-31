@@ -101,6 +101,26 @@ impl Event {
                 node,
                 attempt,
             },
+            Effect::TaskSucceeded {
+                run_id,
+                node,
+                attempt,
+            } => Event::TaskSucceeded {
+                run_id: RunId(run_id),
+                node,
+                attempt,
+            },
+            Effect::TaskFailed {
+                run_id,
+                node,
+                attempt,
+                error,
+            } => Event::TaskFailed {
+                run_id: RunId(run_id),
+                node,
+                attempt,
+                code: error,
+            },
             Effect::Registered { .. } => return None,
         })
     }

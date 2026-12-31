@@ -24,6 +24,9 @@ pub(crate) enum MockBehavior {
         times: usize,
         code: i32,
     },
+    /// Waits for its token, then reports *success* (a late success after a
+    /// deadline or cancel).
+    SucceedWhenCancelled,
 }
 
 /// An in-memory [`Executor`] that records every dispatch and answers from a
@@ -105,6 +108,15 @@ impl Executor for MockExecutor {
                 outputs: HashMap::new(),
                 exit_code: Some(0),
             }),
+            MockBehavior::SucceedWhenCancelled => {
+                let mut cancel = cancel;
+                cancel.cancelled().await;
+                Ok(TaskOutcome {
+                    node_id,
+                    outputs: HashMap::from([("late".to_string(), Value::from(true))]),
+                    exit_code: Some(0),
+                })
+            }
             MockBehavior::Panic => panic!("mock executor panicked dispatching '{node_id}'"),
             MockBehavior::Fail { code } => Err(ExecutorError::TaskFailed {
                 node_id,

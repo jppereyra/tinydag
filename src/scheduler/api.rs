@@ -584,4 +584,60 @@ mod tests {
             0
         );
     }
+
+    /// Livia 094: a success that arrives after the deadline is a timeout. No
+    /// TaskSucceeded event, no outputs, and the cause says TimedOut.
+    #[tokio::test]
+    async fn a_late_success_after_the_deadline_is_a_timeout() {
+        let mock = Arc::new(MockExecutor::new().with("t", MockBehavior::SucceedWhenCancelled));
+        let clock = Arc::new(TestClock::new(1_000));
+        let s = SchedulerBuilder::new(mock.clone())
+            .clock(clock.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut d = dag("d", &["t"], &[]);
+        d.nodes[0].timeout_secs = Some(1);
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let mut events = s.subscribe();
+        let run = s.trigger("d").await.unwrap();
+        started(&mock).await;
+        clock.advance(2_000);
+        let r = full(run).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Failed);
+        assert!(r.outputs.is_empty(), "the late success is not an output");
+        let f = r.first_failure.expect("a cause");
+        assert_eq!(f.node_id, "t");
+        assert!(matches!(f.cause, FailureCause::TimedOut));
+        let mut seen = Vec::new();
+        while let Ok(e) = events.try_recv() {
+            seen.push(e);
+        }
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, Event::TaskSucceeded { .. }))
+        );
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            Event::TaskFailed { code, .. } if *code == crate::scheduler::core::error_code::TIMED_OUT
+        )));
+    }
+
+    /// Livia 094: a run that succeeds after a retry has no first_failure.
+    #[tokio::test]
+    async fn success_after_a_retry_has_no_first_failure() {
+        let s =
+            scheduler(MockExecutor::new().with("r", MockBehavior::FailFirst { times: 1, code: 1 }))
+                .await;
+        let mut d = dag("d", &["r"], &[]);
+        d.nodes[0].retry.max_attempts = 2;
+        d.version_hash = d.compute_version_hash();
+        s.register(d).await.unwrap();
+        let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+        assert!(r.first_failure.is_none());
+        assert!(r.outputs.contains_key("r"));
+    }
 }

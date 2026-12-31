@@ -57,6 +57,8 @@ pub enum FailureCause {
     Executor(ExecutorError),
     /// The payload couldn't be built (say, `DuplicateOutput`); nothing ran.
     Unbuildable(CoreError),
+    /// The attempt passed its deadline (whatever it reported afterwards).
+    TimedOut,
 }
 
 /// A run's result so far; handed over at `RunFinished`.
@@ -203,6 +205,7 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         waiters: HashMap::new(),
         attempts: HashMap::new(),
         results: HashMap::new(),
+        reported: None,
         quiescers: Vec::new(),
         follow_ups: VecDeque::new(),
         stats: Arc::clone(&stats),
@@ -237,6 +240,10 @@ struct Driver {
     attempts: HashMap<AttemptKey, ([u8; 16], u16, String)>,
     /// One entry per run with a dispatched task, removed at `RunFinished`.
     results: HashMap<[u8; 16], Partial>,
+    /// The report being fed, if any. Its data is committed only when the core
+    /// accepts it (a `TaskSucceeded` / `TaskFailed` effect), so late and
+    /// duplicate reports leave no trace.
+    reported: Option<([u8; 16], String, Result<TaskOutcome, ExecutorError>)>,
     quiescers: Vec<oneshot::Sender<()>>,
     /// Inputs produced while applying effects, fed right after.
     follow_ups: VecDeque<Input>,
@@ -391,68 +398,19 @@ impl Driver {
                 },
             },
         };
-        // Record before feeding: the same tick may finish the run. A stale
-        // report changes nothing in the core, so it's undone below.
-        let mut undo = None;
-        if let Some((run_id, _, node_id)) = &owner
-            && let Some(partial) = self.results.get_mut(run_id)
-        {
-            match result {
-                Ok(out) => {
-                    let prev = partial.outputs.insert(node_id.clone(), out);
-                    undo = Some((*run_id, node_id.clone(), prev, false));
-                }
-                Err(ExecutorError::Cancelled { .. }) => {} // a stop, not a cause
-                Err(e) if partial.first_failure.is_none() => {
-                    partial.first_failure = Some(TaskFailure {
-                        node_id: node_id.clone(),
-                        cause: FailureCause::Executor(e),
-                    });
-                    undo = Some((*run_id, node_id.clone(), None, true));
-                }
-                Err(_) => {}
-            }
-        }
-        // Sent before the input is fed, so a run's task events come before its
-        // RunFinished. A report for a run that already finished is late: no event.
-        if let Some((run_id, node, _)) = &owner
-            && self.results.contains_key(run_id)
-        {
-            let (run_id, node) = (super::events::RunId(*run_id), *node);
-            let ev = match &input {
-                Input::TaskFailed { error, .. } => Event::TaskFailed {
-                    run_id,
-                    node,
-                    attempt,
-                    code: *error,
-                },
-                _ => Event::TaskSucceeded {
-                    run_id,
-                    node,
-                    attempt,
-                },
-            };
-            let _ = self.events.send(ev);
-        }
+        // Held while the input is fed; `apply` commits it only if the core
+        // accepts the report (see `reported`).
+        self.reported = owner.map(|(run_id, _, node_id)| (run_id, node_id, result));
         if self.feed(input) == Err(CoreError::StaleTask) {
             self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
-            if let Some((run_id, node_id, prev, failure)) = undo
-                && let Some(partial) = self.results.get_mut(&run_id)
-            {
-                if failure {
-                    partial.first_failure = None;
-                } else if let Some(prev) = prev {
-                    partial.outputs.insert(node_id, prev);
-                } else {
-                    partial.outputs.remove(&node_id);
-                }
-            }
         }
+        self.reported = None;
     }
 
     /// One `Core::handle`, its effects, then any follow-up inputs they produced.
     fn feed(&mut self, input: Input) -> Result<(), CoreError> {
         let result = self.tick(input);
+        self.reported = None; // belongs to `input` only, not to follow-ups
         while let Some(next) = self.follow_ups.pop_front() {
             let _ = self.tick(next);
         }
@@ -485,8 +443,35 @@ impl Driver {
                     h.cancel();
                 }
             }
+            Effect::TaskSucceeded { run_id, .. } => {
+                if let Some((r, node_id, Ok(out))) = self.reported.take()
+                    && r == run_id
+                    && let Some(partial) = self.results.get_mut(&run_id)
+                {
+                    partial.outputs.insert(node_id, out);
+                }
+            }
+            Effect::TaskFailed { run_id, error, .. } => {
+                let Some((r, node_id, result)) = self.reported.take() else {
+                    return; // an unbuildable payload: recorded at dispatch
+                };
+                let cause = match result {
+                    _ if error == error_code::TIMED_OUT => FailureCause::TimedOut,
+                    Err(e) => FailureCause::Executor(e),
+                    Ok(_) => return, // unreachable: a success fails only by deadline
+                };
+                if r == run_id
+                    && let Some(partial) = self.results.get_mut(&run_id)
+                    && partial.first_failure.is_none()
+                {
+                    partial.first_failure = Some(TaskFailure { node_id, cause });
+                }
+            }
             Effect::RunFinished { run_id, outcome } => {
-                let partial = self.results.remove(&run_id).unwrap_or_default();
+                let mut partial = self.results.remove(&run_id).unwrap_or_default();
+                if outcome == RunOutcome::Succeeded {
+                    partial.first_failure = None; // every failure was retried away
+                }
                 if let Some(w) = self.waiters.remove(&run_id) {
                     let _ = w.send(RunResult {
                         outcome,
