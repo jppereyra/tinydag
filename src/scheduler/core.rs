@@ -75,6 +75,14 @@ pub mod error_code {
     pub const EXITED_NO_REPORT: u8 = 2;
     /// The attempt ran past its node's `timeout_secs`.
     pub const TIMED_OUT: u8 = 3;
+    /// Two predecessors produced the same declared input (`Core::payload`). The same
+    /// inputs would conflict again, so this is never retried.
+    pub const DUPLICATE_OUTPUT: u8 = 4;
+
+    /// Whether a failure with this code may use the node's remaining attempts.
+    pub fn is_retryable(code: u8) -> bool {
+        code != DUPLICATE_OUTPUT
+    }
 }
 
 /// Why the core asks for an attempt to stop.
@@ -709,7 +717,10 @@ impl Core {
         let (max_attempts, delay, _) = self.policy(dag, row.node);
         let tr = self.tables.task_mut(t).expect("live");
         tr.error = error;
-        if u32::from(tr.retries_used) + 1 < max_attempts && tr.retries_used < u8::MAX {
+        if error_code::is_retryable(error)
+            && u32::from(tr.retries_used) + 1 < max_attempts
+            && tr.retries_used < u8::MAX
+        {
             tr.retries_used += 1;
             tr.deadline_ms = 0;
             if delay == 0 {
@@ -939,6 +950,9 @@ impl Core {
     /// and a declared name produced twice is `DuplicateOutput`). Read-only.
     pub fn payload(&self, t: Handle) -> Result<crate::executor::DispatchPayload, CoreError> {
         let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
+        if !matches!(row.state, TaskState::DISPATCHED | TaskState::RUNNING) {
+            return Err(CoreError::StaleTask); // only a live attempt has a payload
+        }
         let run = self
             .tables
             .handle_at(Table::Run, row.run)
@@ -949,11 +963,16 @@ impl Core {
             .expect("live dag has a plan");
         let dag = plan.dag();
         let node = plan.node(u32::from(row.node));
+        // A HashMap, like the payload's field. If payloads ever join the determinism
+        // log, switch to a BTreeMap so their order is fixed.
         let mut inputs = std::collections::HashMap::new();
         for &pred in plan.predecessors(u32::from(row.node)) {
             let Some(out) = self.outputs.get(r.run_id, pred as u16) else {
                 continue;
             };
+            // The driver stores executor outputs (a `HashMap`) as a JSON object, so
+            // this always matches, like `runner::run` which only sees maps.
+            debug_assert!(out.is_object(), "outputs are stored as objects");
             let Some(out) = out.as_object() else {
                 continue;
             };
@@ -2016,6 +2035,12 @@ mod tests {
         let root = dispatched(&step(&mut c, trig("w", 7), 10))[0];
         let p = c.payload(root.1).unwrap();
         assert_eq!(p.node_id, "n0");
+        let pending = c.tables().task_handle(c.runs[&[7; 16]], 3).unwrap();
+        assert_eq!(
+            c.payload(pending).unwrap_err(),
+            CoreError::StaleTask,
+            "not dispatched"
+        );
         assert!(p.inputs.is_empty());
         assert_eq!(p.ctx.run_id, "07".repeat(16));
         assert_eq!(p.ctx.dag_id, "w");
@@ -2058,6 +2083,24 @@ mod tests {
         );
         assert_eq!(c.in_use(), 1);
         assert_eq!(c.next_due(), None);
+    }
+
+    /// Livia 058: a duplicate-output failure skips the remaining attempts.
+    #[test]
+    fn duplicate_output_is_not_retried() {
+        let mut c = retry_core(3, 0, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        let fx = step(
+            &mut c,
+            Input::TaskFailed {
+                task: d.1,
+                attempt: d.2,
+                error: error_code::DUPLICATE_OUTPUT,
+            },
+            11,
+        );
+        assert!(dispatched(&fx).is_empty(), "no retry");
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
     }
 
     fn one_row_core() -> Core {
