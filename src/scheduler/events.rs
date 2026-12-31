@@ -47,6 +47,18 @@ pub enum Event {
         node: u16,
         attempt: u64,
     },
+    TaskSucceeded {
+        run_id: RunId,
+        node: u16,
+        attempt: u64,
+    },
+    /// `code` is the core's error code (see `core::error_code`).
+    TaskFailed {
+        run_id: RunId,
+        node: u16,
+        attempt: u64,
+        code: u8,
+    },
     /// The attempt was told to stop; it still reports before its slot frees.
     TaskCancelRequested {
         run_id: RunId,

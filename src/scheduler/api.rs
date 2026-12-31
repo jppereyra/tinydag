@@ -171,12 +171,13 @@ impl Scheduler {
     }
 }
 
+pub use super::driver::{FailureCause, RunResult, TaskFailure};
 pub use super::events::{Event, RunId};
 
 /// One triggered run.
 pub struct RunHandle {
     run_id: RunId,
-    done: oneshot::Receiver<RunOutcome>,
+    done: oneshot::Receiver<RunResult>,
 }
 
 impl RunHandle {
@@ -186,7 +187,7 @@ impl RunHandle {
 
     /// Waits for the run to finish. `None` if the scheduler stopped first. A run
     /// with a stuck attempt (see [`Stats::stuck_attempts`]) never finishes.
-    pub async fn wait(self) -> Option<RunOutcome> {
+    pub async fn wait(self) -> Option<RunResult> {
         self.done.await.ok()
     }
 }
@@ -234,6 +235,10 @@ mod tests {
     }
 
     async fn wait(run: RunHandle) -> Option<RunOutcome> {
+        full(run).await.map(|r| r.outcome)
+    }
+
+    async fn full(run: RunHandle) -> Option<RunResult> {
         tokio::time::timeout(Duration::from_secs(10), run.wait())
             .await
             .expect("run finished in time")
@@ -517,5 +522,65 @@ mod tests {
         s.drain().await;
         closed(rx).await;
         closed(s.subscribe()).await;
+    }
+
+    /// 6a: the result carries each node's outputs.
+    #[tokio::test]
+    async fn the_result_has_outputs_by_node() {
+        let out = std::collections::HashMap::from([("n".to_string(), serde_json::json!(7))]);
+        let s = scheduler(MockExecutor::new().with("a", MockBehavior::Succeed(out))).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+        assert!(r.first_failure.is_none());
+        assert_eq!(r.outputs["a"].outputs["n"], serde_json::json!(7));
+        assert!(r.outputs.contains_key("b"));
+    }
+
+    /// 6a + Livia 089: the first failure keeps the executor's own error, and
+    /// nothing is left behind once runs finish.
+    #[tokio::test]
+    async fn the_first_failure_keeps_the_executor_error_and_nothing_leaks() {
+        let s = scheduler(MockExecutor::new().with("a", MockBehavior::Fail { code: 3 })).await;
+        s.register(dag("d", &["a", "b"], &[("a", "b")]))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            let r = full(s.trigger("d").await.unwrap()).await.unwrap();
+            assert_eq!(r.outcome, RunOutcome::Failed);
+            let f = r.first_failure.expect("a failure");
+            assert_eq!(f.node_id, "a");
+            assert!(matches!(
+                f.cause,
+                FailureCause::Executor(crate::executor::ExecutorError::TaskFailed { code: 3, .. })
+            ));
+            assert!(!r.outputs.contains_key("b"));
+        }
+        s.quiesce().await;
+        let pending = || {
+            s.driver
+                .stats()
+                .pending_results
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(pending(), 0);
+        // A cancelled run's partial result goes too.
+        let (h, mock) = hanging().await;
+        let run = h.trigger("d").await.unwrap();
+        started(&mock).await;
+        h.cancel(run.run_id()).await.unwrap();
+        let r = full(run).await.unwrap();
+        assert_eq!(r.outcome, RunOutcome::Cancelled);
+        assert!(r.first_failure.is_none(), "a stop is not a failure");
+        h.quiesce().await;
+        assert_eq!(
+            h.driver
+                .stats()
+                .pending_results
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

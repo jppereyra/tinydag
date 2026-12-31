@@ -32,7 +32,39 @@ use super::events::Event;
 use super::tables::Handle;
 use crate::executor::{CancelHandle, CancelToken, Executor, ExecutorError, TaskOutcome};
 
-type Waiter = ([u8; 16], oneshot::Sender<RunOutcome>);
+type Waiter = ([u8; 16], oneshot::Sender<RunResult>);
+
+/// What a finished run hands its waiter.
+#[derive(Debug)]
+pub struct RunResult {
+    pub outcome: RunOutcome,
+    /// Every attempt that succeeded, by node id (the last one wins on retry).
+    pub outputs: HashMap<String, TaskOutcome>,
+    /// The first task failure, with the executor's own error. `None` for a
+    /// success, and for a run that was only cancelled.
+    pub first_failure: Option<TaskFailure>,
+}
+
+#[derive(Debug)]
+pub struct TaskFailure {
+    pub node_id: String,
+    pub cause: FailureCause,
+}
+
+#[derive(Debug)]
+pub enum FailureCause {
+    /// The executor reported an error for the attempt.
+    Executor(ExecutorError),
+    /// The payload couldn't be built (say, `DuplicateOutput`); nothing ran.
+    Unbuildable(CoreError),
+}
+
+/// A run's result so far; handed over at `RunFinished`.
+#[derive(Default)]
+struct Partial {
+    outputs: HashMap<String, TaskOutcome>,
+    first_failure: Option<TaskFailure>,
+}
 
 enum Command {
     Input {
@@ -58,6 +90,8 @@ pub struct DriverStats {
     pub panics_leaked: AtomicU64,
     /// Reports the core answered with `StaleTask` (ignored).
     pub late_reports: AtomicU64,
+    /// Runs with a result being collected (should be 0 once quiet).
+    pub pending_results: AtomicU64,
 }
 
 /// A handle to a running driver. Cheap to clone. Once the driver has stopped, calls
@@ -84,7 +118,7 @@ impl DriverHandle {
         &self,
         dag_id: &str,
         run_id: [u8; 16],
-    ) -> Result<oneshot::Receiver<RunOutcome>, CoreError> {
+    ) -> Result<oneshot::Receiver<RunResult>, CoreError> {
         let (tx, rx) = oneshot::channel();
         let input = Input::Trigger {
             dag_id: dag_id.to_string(),
@@ -167,6 +201,8 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         report_tx,
         in_flight: HashMap::new(),
         waiters: HashMap::new(),
+        attempts: HashMap::new(),
+        results: HashMap::new(),
         quiescers: Vec::new(),
         follow_ups: VecDeque::new(),
         stats: Arc::clone(&stats),
@@ -196,7 +232,11 @@ struct Driver {
     clock: Arc<dyn Clock>,
     report_tx: mpsc::UnboundedSender<Report>,
     in_flight: HashMap<AttemptKey, CancelHandle>,
-    waiters: HashMap<[u8; 16], oneshot::Sender<RunOutcome>>,
+    waiters: HashMap<[u8; 16], oneshot::Sender<RunResult>>,
+    /// `(run_id, node index, node_id)` of every dispatched attempt, until it reports.
+    attempts: HashMap<AttemptKey, ([u8; 16], u16, String)>,
+    /// One entry per run with a dispatched task, removed at `RunFinished`.
+    results: HashMap<[u8; 16], Partial>,
     quiescers: Vec<oneshot::Sender<()>>,
     /// Inputs produced while applying effects, fed right after.
     follow_ups: VecDeque<Input>,
@@ -237,6 +277,9 @@ impl Driver {
                     let _ = self.feed(Input::Tick);
                 }
             }
+            self.stats
+                .pending_results
+                .store(self.results.len() as u64, Ordering::Relaxed);
             if self.in_flight.is_empty()
                 && self.follow_ups.is_empty()
                 && commands.is_empty()
@@ -317,19 +360,28 @@ impl Driver {
     fn report(&mut self, r: Report) {
         self.in_flight.remove(&key(r.task, r.attempt));
         let (task, attempt) = (r.task, r.attempt);
-        let input = match r.result {
+        let owner = self.attempts.remove(&key(task, attempt));
+        let result = match r.result {
             Err(join) => {
                 // No terminal: nothing proves the attempt's processes are gone.
                 self.stats.panics_leaked.fetch_add(1, Ordering::Relaxed);
                 tracing::error!(error = %join, "executor future panicked; its slot stays held");
                 return;
             }
-            Ok(Ok(out)) => Input::TaskSucceeded {
+            Ok(result) => result,
+        };
+        let input = match &result {
+            Ok(out) => Input::TaskSucceeded {
                 task,
                 attempt,
-                outputs: serde_json::Value::Object(out.outputs.into_iter().collect()),
+                outputs: serde_json::Value::Object(
+                    out.outputs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                ),
             },
-            Ok(Err(e)) => Input::TaskFailed {
+            Err(e) => Input::TaskFailed {
                 task,
                 attempt,
                 error: match e {
@@ -339,8 +391,62 @@ impl Driver {
                 },
             },
         };
+        // Record before feeding: the same tick may finish the run. A stale
+        // report changes nothing in the core, so it's undone below.
+        let mut undo = None;
+        if let Some((run_id, _, node_id)) = &owner
+            && let Some(partial) = self.results.get_mut(run_id)
+        {
+            match result {
+                Ok(out) => {
+                    let prev = partial.outputs.insert(node_id.clone(), out);
+                    undo = Some((*run_id, node_id.clone(), prev, false));
+                }
+                Err(ExecutorError::Cancelled { .. }) => {} // a stop, not a cause
+                Err(e) if partial.first_failure.is_none() => {
+                    partial.first_failure = Some(TaskFailure {
+                        node_id: node_id.clone(),
+                        cause: FailureCause::Executor(e),
+                    });
+                    undo = Some((*run_id, node_id.clone(), None, true));
+                }
+                Err(_) => {}
+            }
+        }
+        // Sent before the input is fed, so a run's task events come before its
+        // RunFinished. A report for a run that already finished is late: no event.
+        if let Some((run_id, node, _)) = &owner
+            && self.results.contains_key(run_id)
+        {
+            let (run_id, node) = (super::events::RunId(*run_id), *node);
+            let ev = match &input {
+                Input::TaskFailed { error, .. } => Event::TaskFailed {
+                    run_id,
+                    node,
+                    attempt,
+                    code: *error,
+                },
+                _ => Event::TaskSucceeded {
+                    run_id,
+                    node,
+                    attempt,
+                },
+            };
+            let _ = self.events.send(ev);
+        }
         if self.feed(input) == Err(CoreError::StaleTask) {
             self.stats.late_reports.fetch_add(1, Ordering::Relaxed);
+            if let Some((run_id, node_id, prev, failure)) = undo
+                && let Some(partial) = self.results.get_mut(&run_id)
+            {
+                if failure {
+                    partial.first_failure = None;
+                } else if let Some(prev) = prev {
+                    partial.outputs.insert(node_id, prev);
+                } else {
+                    partial.outputs.remove(&node_id);
+                }
+            }
         }
     }
 
@@ -368,25 +474,46 @@ impl Driver {
             let _ = self.events.send(ev); // no subscribers is fine
         }
         match e {
-            Effect::Dispatch { task, attempt, .. } => self.dispatch(task, attempt),
+            Effect::Dispatch {
+                run_id,
+                node,
+                task,
+                attempt,
+            } => self.dispatch(run_id, node, task, attempt),
             Effect::Cancel { task, attempt, .. } => {
                 if let Some(h) = self.in_flight.get(&key(task, attempt)) {
                     h.cancel();
                 }
             }
             Effect::RunFinished { run_id, outcome } => {
+                let partial = self.results.remove(&run_id).unwrap_or_default();
                 if let Some(w) = self.waiters.remove(&run_id) {
-                    let _ = w.send(outcome);
+                    let _ = w.send(RunResult {
+                        outcome,
+                        outputs: partial.outputs,
+                        first_failure: partial.first_failure,
+                    });
                 }
             }
             _ => {}
         }
     }
 
-    fn dispatch(&mut self, task: Handle, attempt: u64) {
+    fn dispatch(&mut self, run_id: [u8; 16], node: u16, task: Handle, attempt: u64) {
         let payload = match self.core.payload(task) {
             Ok(p) => p,
             Err(e) => {
+                let node_id = match &e {
+                    CoreError::DuplicateOutput { node_id, .. } => node_id.clone(),
+                    _ => String::new(),
+                };
+                let partial = self.results.entry(run_id).or_default();
+                if partial.first_failure.is_none() {
+                    partial.first_failure = Some(TaskFailure {
+                        node_id,
+                        cause: FailureCause::Unbuildable(e.clone()),
+                    });
+                }
                 // The effect failed before anything ran: report it as an input.
                 let error = match e {
                     CoreError::DuplicateOutput { .. } => error_code::DUPLICATE_OUTPUT,
@@ -402,6 +529,9 @@ impl Driver {
         };
         let (handle, token) = CancelToken::pair();
         self.in_flight.insert(key(task, attempt), handle);
+        self.results.entry(run_id).or_default();
+        self.attempts
+            .insert(key(task, attempt), (run_id, node, payload.node_id.clone()));
         let executor = Arc::clone(&self.executor);
         let job = tokio::spawn(async move { executor.execute(payload, token).await });
         let tx = self.report_tx.clone();
@@ -479,11 +609,12 @@ mod tests {
         (h, mock, clock)
     }
 
-    async fn outcome(rx: oneshot::Receiver<RunOutcome>) -> RunOutcome {
+    async fn outcome(rx: oneshot::Receiver<RunResult>) -> RunOutcome {
         tokio::time::timeout(Duration::from_secs(10), rx)
             .await
             .expect("run finished")
             .expect("waiter kept")
+            .outcome
     }
 
     /// Also defect 8: the mock finishes at once, and the waiter still sees it.
