@@ -78,12 +78,16 @@ pub mod error_code {
     /// Two predecessors produced the same declared input (`Core::payload`). The same
     /// inputs would conflict again, so this is never retried.
     pub const DUPLICATE_OUTPUT: u8 = 4;
+    /// The executor's future panicked and the executor promised that proves the
+    /// attempt's processes are gone (`Executor::panics_are_contained`). A panic
+    /// is a bug, usually deterministic, so this is never retried.
+    pub const PANICKED: u8 = 5;
 
     /// Whether a failure with this code may use the node's remaining attempts.
     /// A new code for a permanent failure (one that retrying can't fix) must be
     /// listed here, or it will burn the node's attempts.
     pub fn is_retryable(code: u8) -> bool {
-        code != DUPLICATE_OUTPUT
+        code != DUPLICATE_OUTPUT && code != PANICKED
     }
 }
 
