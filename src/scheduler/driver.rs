@@ -11,6 +11,12 @@
 //! future is **not** reported at all. Its slot stays held (counted in
 //! `panics_leaked`), because nothing proves its processes are gone.
 //!
+//! A run with a panicked attempt never finishes: even `Cancel` waits for a terminal
+//! that won't come, and if the attempt had a deadline the row moves to TimingOut
+//! and stays there. That's deliberate: there is no "forget this attempt" escape,
+//! because it would free a slot without proof. The way out is a restart (and
+//! Phase 7 restore); until then the run is visible as stuck.
+//!
 //! Late reports (for attempts the core has already written off) get `StaleTask`
 //! or `Ok` back from the core; the driver ignores both and counts `StaleTask`.
 
@@ -425,6 +431,35 @@ mod tests {
         assert_eq!(h.stats().panics_leaked.load(Ordering::Relaxed), 1);
         let done = h.trigger("q", [2; 16]).await.unwrap();
         assert_eq!(outcome(done).await, RunOutcome::Succeeded);
+    }
+
+    /// Livia 064: a trigger that SKIP turns away is an error, so no waiter is left
+    /// behind to hang.
+    #[tokio::test]
+    async fn a_skipped_trigger_errors_and_leaves_no_waiter() {
+        use crate::scheduler::core::Limits;
+        use crate::scheduler::region::Overlap;
+
+        let mock = MockExecutor::new().with("s", MockBehavior::HangUntilCancelled);
+        let (h, _, _) = start(mock);
+        h.input(Input::Register(dag("s", &[("s", &[], &[])], &[])))
+            .await
+            .unwrap();
+        h.input(Input::SetLimits {
+            dag_id: "s".into(),
+            limits: Limits {
+                max_active: 1,
+                max_queued: 1,
+                overlap: Overlap::SKIP,
+            },
+        })
+        .await
+        .unwrap();
+        let first = h.trigger("s", [1; 16]).await.unwrap();
+        let second = h.trigger("s", [2; 16]).await;
+        assert_eq!(second.unwrap_err(), CoreError::Overlap("s".into()));
+        h.input(Input::Cancel { run_id: [1; 16] }).await.unwrap();
+        assert_eq!(outcome(first).await, RunOutcome::Cancelled);
     }
 
     /// Pin 4: a caller that drops its reply doesn't hurt the driver, and the input
