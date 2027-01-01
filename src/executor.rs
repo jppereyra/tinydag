@@ -341,6 +341,15 @@ impl LocalExecutor {
 
 #[async_trait]
 impl Executor for LocalExecutor {
+    /// `supervise` catches a panic in its body, clears the attempt's whole
+    /// process group (SIGKILL, then probe to ESRCH, waiting as long as it takes)
+    /// and only then resumes the panic. Outside `supervise`, `execute` panics
+    /// either before the spawn (no processes) or after the group is cleared.
+    /// Assumes `panic = "unwind"` (the default; not overridden in Cargo.toml).
+    fn panics_are_contained(&self) -> bool {
+        true
+    }
+
     #[tracing::instrument(
         skip(self, payload, cancel),
         fields(
@@ -477,6 +486,38 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
     }
 }
 
+/// Polls a future, turning a panic inside it into `Err(payload)`. The unwind
+/// runs the body's `Drop`s inside the catch, so the failed future holds no live
+/// state afterwards. A `Drop` that panics *during* that unwind aborts the
+/// process; keep attempt-scoped guards non-panicking.
+struct CatchUnwind<F>(std::pin::Pin<Box<F>>);
+
+impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let inner = self.0.as_mut();
+        // AssertUnwindSafe: after a panic the body's state is never touched again
+        // (only `group`, a plain i32 set before any await that can panic).
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(v)) => std::task::Poll::Ready(Ok(v)),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    /// A node with this id makes `supervise` panic before spawning.
+    pub const PANIC_BEFORE_SPAWN: &str = "panic_before_spawn";
+    /// A node with this id makes `supervise` panic 1.5s after spawning.
+    pub const PANIC_AFTER_SPAWN: &str = "panic_after_spawn";
+}
+
 /// Waits until no process is left in group `pgid`, SIGKILLing what remains. It
 /// probes before every signal, so if the group is already gone it sends nothing
 /// (the id may have been reused). Residual risk: if the leader was the last member,
@@ -484,6 +525,7 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
 /// it in the microseconds before the first probe. Probe-first keeps it to that
 /// window; closing it fully needs a pidfd or a cgroup. Past [`GROUP_EXIT_LIMIT`] it counts an overrun
 /// and keeps waiting.
+/// Must not panic: it runs on the panic path of `supervise`.
 async fn clear_group(pgid: i32) {
     #[cfg(unix)]
     {
@@ -576,8 +618,13 @@ async fn supervise(
     let payload = &payload;
     // Set once the operator is spawned; its group is cleared after every terminal.
     let mut group: Option<i32> = None;
-    let result: Result<TaskOutcome, ExecutorError> = async {
+    let body = async {
         use crate::control_server::ControlEvent;
+
+        #[cfg(test)]
+        if payload.node_id == test_hooks::PANIC_BEFORE_SPAWN {
+            panic!("injected panic before spawn");
+        }
 
         let stdin_json =
             serde_json::to_string(payload).expect("DispatchPayload serialization should not fail");
@@ -602,6 +649,9 @@ async fn supervise(
         );
 
         // The operator leads its own group; cancel and timeouts kill all of it.
+        // No panic may happen between the spawn and `group = Some(..)`: the catch
+        // path below only clears a group it knows. `id()` is Some for a child
+        // that hasn't been waited on.
         let pgid = child.id().expect("just spawned") as i32;
         group = Some(pgid);
         // Forward stderr through a pipe: a background group writing to a terminal
@@ -620,6 +670,13 @@ async fn supervise(
                     source: e,
                 }
             })?;
+        }
+
+        #[cfg(test)]
+        if payload.node_id == test_hooks::PANIC_AFTER_SPAWN {
+            // After the payload is delivered, so the operator runs and forks.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            panic!("injected panic after spawn");
         }
 
         let start = Instant::now();
@@ -739,8 +796,22 @@ async fn supervise(
                 });
             }
         }
-    }
-    .await;
+    };
+    let caught = CatchUnwind(Box::pin(body)).await; // drops the body: `group` is free
+    let result: Result<TaskOutcome, ExecutorError> = match caught {
+        Ok(r) => r,
+        Err(panic) => {
+            // The body panicked. Dropping its `Child` sent one SIGTERM; a panicked
+            // attempt gets no grace beyond that. Clear the group (SIGKILL, then
+            // ESRCH) *before* the panic leaves this task: the scheduler frees the
+            // slot when it sees the panic (`panics_are_contained`).
+            // Must not panic: `clear_group` has no unwrap/expect/indexing.
+            if let Some(pgid) = group {
+                clear_group(pgid).await;
+            }
+            std::panic::resume_unwind(panic);
+        }
+    };
     // Whatever the outcome, nothing from the attempt may outlive its terminal: a
     // task can exit normally and leave a background process in the group.
     // On an early return (`?`) with the leader still unreaped, `TerminateOnDrop`
