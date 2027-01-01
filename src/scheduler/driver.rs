@@ -30,7 +30,10 @@ use super::clock::Clock;
 use super::core::{Core, CoreError, Effect, Input, RunOutcome, error_code};
 use super::events::Event;
 use super::tables::Handle;
-use crate::executor::{CancelHandle, CancelToken, Executor, ExecutorError, TaskOutcome};
+use crate::executor::{
+    CancelHandle, CancelToken, Executor, ExecutorError, FailureKind, TaskOutcome,
+};
+use crate::session::{self, BindOutcome, Report as SessionReport, TaskKey, proto};
 
 type Waiter = ([u8; 16], oneshot::Sender<RunResult>);
 
@@ -91,6 +94,33 @@ enum Command {
     Quiesce(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
     Drain(oneshot::Sender<()>),
+    Session(SessionMsg),
+}
+
+/// How long a cancelled operator gets between SIGTERM and SIGKILL.
+pub const CANCEL_GRACE_MS: u32 = 10_000;
+
+/// What an operator connection hands the driver (protocol v2, phase 3 slice 1b).
+/// Each connection has its own `conn` nonce; messages from one connection keep
+/// their order because they share this one ingress.
+pub enum SessionMsg {
+    /// A valid `Hello`. The driver answers with a `Cancel` if the attempt is
+    /// unknown, finished or being cancelled, and supersedes an older connection.
+    Hello {
+        key: TaskKey,
+        conn: u64,
+        reply: mpsc::UnboundedSender<proto::SchedulerMsg>,
+    },
+    /// A forwarded report. Always acked after the tick, applied or not: an ack
+    /// only means "stop resending".
+    Report {
+        key: TaskKey,
+        seq: u32,
+        report: SessionReport,
+        reply: mpsc::UnboundedSender<proto::SchedulerMsg>,
+    },
+    /// The connection ended (any way). Ignored unless it is the attempt's current one.
+    Closed { key: TaskKey, conn: u64 },
 }
 
 struct Report {
@@ -177,6 +207,11 @@ impl DriverHandle {
 
     /// A receiver for every event from now on. See [`super::events`]. After
     /// the driver has stopped, the receiver is already closed.
+    /// Hands one operator-connection message to the driver.
+    pub fn session(&self, msg: SessionMsg) {
+        let _ = self.tx.send(Command::Session(msg));
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         match self.events.upgrade() {
             Some(tx) => tx.subscribe(),
@@ -223,6 +258,8 @@ pub fn spawn(core: Core, executor: Arc<dyn Executor>, clock: Arc<dyn Clock>) -> 
         in_flight: HashMap::new(),
         waiters: HashMap::new(),
         attempts: HashMap::new(),
+        by_task: HashMap::new(),
+        sessions: HashMap::new(),
         results: HashMap::new(),
         reported: None,
         quiescers: Vec::new(),
@@ -255,6 +292,11 @@ struct Driver {
     report_tx: mpsc::UnboundedSender<Report>,
     in_flight: HashMap<AttemptKey, CancelHandle>,
     waiters: HashMap<[u8; 16], oneshot::Sender<RunResult>>,
+    /// `(run_id, node_id, attempt)` → attempt, for routing a session `Hello`, until
+    /// the attempt's terminal is taken (session or executor).
+    by_task: HashMap<([u8; 16], String, u64), AttemptKey>,
+    /// The current connection of each attempt: `(conn, reply)`.
+    sessions: HashMap<AttemptKey, (u64, mpsc::UnboundedSender<proto::SchedulerMsg>)>,
     /// `(run_id, node index, node_id)` of every dispatched attempt, until it reports.
     attempts: HashMap<AttemptKey, ([u8; 16], u16, String)>,
     /// One entry per run with a dispatched task, removed at `RunFinished`.
@@ -340,6 +382,9 @@ impl Driver {
 
     fn command(&mut self, cmd: Command) {
         match cmd {
+            // Terminals still count while stopping: they free nothing early and
+            // settle verdicts the stop is waiting for.
+            Command::Session(m) => self.session(m),
             Command::Quiesce(q) => self.quiescers.push(q),
             Command::Shutdown(r) => {
                 self.stop_replies.push(r);
@@ -387,6 +432,10 @@ impl Driver {
         self.in_flight.remove(&key(r.task, r.attempt));
         let (task, attempt) = (r.task, r.attempt);
         let owner = self.attempts.remove(&key(task, attempt));
+        self.sessions.remove(&key(task, attempt));
+        if let Some((run_id, _, node_id)) = &owner {
+            self.by_task.remove(&(*run_id, node_id.clone(), attempt));
+        }
         let result = match r.result {
             Err(join) if join.is_panic() && self.executor.panics_are_contained() => {
                 let message = panic_message(join.into_panic());
@@ -436,6 +485,77 @@ impl Driver {
         // The future resolved, so the attempt's processes are gone: free its slot.
         // Always after the terminal, never before (a stray early one would leak it).
         let _ = self.feed(Input::Released { task, attempt });
+    }
+
+    fn session(&mut self, m: SessionMsg) {
+        match m {
+            SessionMsg::Hello {
+                key: k,
+                conn,
+                reply,
+            } => {
+                let found = self.route(&k);
+                let outcome = match found {
+                    None => BindOutcome::Unknown,
+                    Some(ak) if self.in_flight.get(&ak).is_some_and(|h| h.is_cancelled()) => {
+                        BindOutcome::Cancelling {
+                            grace_ms: CANCEL_GRACE_MS,
+                        }
+                    }
+                    Some(_) => BindOutcome::Live,
+                };
+                if let Some(ak) = found
+                    && let Some((old, old_reply)) = self.sessions.insert(ak, (conn, reply.clone()))
+                    && old != conn
+                {
+                    let _ = old_reply.send(proto::SchedulerMsg {
+                        msg: Some(proto::scheduler_msg::Msg::Cancel(proto::Cancel {
+                            reason: proto::CancelReason::Superseded as i32,
+                            grace_ms: CANCEL_GRACE_MS,
+                        })),
+                    });
+                }
+                if let Some(cancel) = session::cancel_for(outcome) {
+                    let _ = reply.send(cancel);
+                }
+            }
+            SessionMsg::Report {
+                key: k,
+                seq,
+                report,
+                reply,
+            } => {
+                if !matches!(report, SessionReport::Started)
+                    && let Some(ak) = self.route(&k)
+                {
+                    self.by_task
+                        .remove(&(k.run_id, k.node_id.clone(), k.attempt));
+                    let owner = self.attempts.remove(&ak);
+                    let task = Handle {
+                        idx: ak.0,
+                        generation: ak.1,
+                    };
+                    let (held, input) = session_terminal(task, ak.2, &k.node_id, report);
+                    // The slot stays held: `Released` comes when the executor's
+                    // future resolves (Sibilla 008), not from the session.
+                    self.feed_report(owner, held, input);
+                }
+                let _ = reply.send(session::ack(seq));
+            }
+            SessionMsg::Closed { key: k, conn } => {
+                if let Some(ak) = self.route(&k)
+                    && self.sessions.get(&ak).is_some_and(|(c, _)| *c == conn)
+                {
+                    self.sessions.remove(&ak);
+                }
+            }
+        }
+    }
+
+    fn route(&self, k: &TaskKey) -> Option<AttemptKey> {
+        self.by_task
+            .get(&(k.run_id, k.node_id.clone(), k.attempt))
+            .copied()
     }
 
     /// Feeds one report's input with its data held (see `reported`): `apply`
@@ -563,6 +683,10 @@ impl Driver {
         self.results.entry(run_id).or_default();
         self.attempts
             .insert(key(task, attempt), (run_id, node, payload.node_id.clone()));
+        self.by_task.insert(
+            (run_id, payload.node_id.clone(), attempt),
+            key(task, attempt),
+        );
         let executor = Arc::clone(&self.executor);
         let job = tokio::spawn(async move { executor.execute(payload, token).await });
         let tx = self.report_tx.clone();
@@ -587,6 +711,88 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
             |s| (*s).to_string(),
         ),
     }
+}
+
+/// A session terminal as the held data and the core input, like an executor result.
+fn session_terminal(
+    task: Handle,
+    attempt: u64,
+    node_id: &str,
+    report: SessionReport,
+) -> (Held, Input) {
+    let node_id = node_id.to_string();
+    let err = match report {
+        SessionReport::Succeeded { outputs_json } => {
+            let json = if outputs_json.is_empty() {
+                "{}"
+            } else {
+                &outputs_json
+            };
+            match serde_json::from_str::<HashMap<String, serde_json::Value>>(json) {
+                Ok(outputs) => {
+                    let input = Input::TaskSucceeded {
+                        task,
+                        attempt,
+                        outputs: serde_json::Value::Object(
+                            outputs
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        ),
+                    };
+                    let out = TaskOutcome {
+                        node_id,
+                        outputs,
+                        exit_code: None,
+                    };
+                    return (Held::Ok(out), input);
+                }
+                Err(e) => ExecutorError::TaskFailed {
+                    node_id,
+                    kind: FailureKind::Unspecified,
+                    code: 0,
+                    message: format!("invalid outputs: {e}"),
+                },
+            }
+        }
+        SessionReport::Failed(f) => {
+            use proto::FailedErrorType as T;
+            let t = T::try_from(f.error_type).unwrap_or(T::Unspecified);
+            let kind = match t {
+                T::TaskFailed => FailureKind::TaskFailed,
+                T::RuntimeError => FailureKind::RuntimeError,
+                T::ValidationFailed => FailureKind::ValidationFailed,
+                T::InvalidConfig => FailureKind::InvalidConfig,
+                _ => FailureKind::Unspecified,
+            };
+            match t {
+                T::Cancelled => ExecutorError::Cancelled { node_id },
+                T::TimedOut => ExecutorError::TaskTimedOut {
+                    node_id,
+                    timeout_secs: 0,
+                },
+                _ => ExecutorError::TaskFailed {
+                    node_id,
+                    kind,
+                    code: f.exit_code,
+                    message: f.message,
+                },
+            }
+        }
+        SessionReport::Started => unreachable!("not a terminal"),
+    };
+    let error = match err {
+        ExecutorError::TaskTimedOut { .. } => error_code::TIMED_OUT,
+        _ => error_code::FAILED,
+    };
+    (
+        Held::Err(err),
+        Input::TaskFailed {
+            task,
+            attempt,
+            error,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -657,6 +863,135 @@ mod tests {
             .expect("run finished")
             .expect("waiter kept")
             .outcome
+    }
+
+    /// Slice 1b: a single hanging node `a` of DAG `one`, dispatched; returns its key.
+    async fn one_dispatched(h: &DriverHandle) -> (TaskKey, oneshot::Receiver<RunResult>) {
+        let mut ev = h.subscribe();
+        h.input(Input::Register(dag("one", &[("a", &[], &[])], &[])))
+            .await
+            .unwrap();
+        let done = h.trigger("one", [3; 16]).await.unwrap();
+        let attempt = loop {
+            if let Event::TaskDispatched { attempt, .. } = ev.recv().await.unwrap() {
+                break attempt;
+            }
+        };
+        let key = TaskKey {
+            run_id: [3; 16],
+            node_id: "a".into(),
+            attempt,
+        };
+        (key, done)
+    }
+
+    fn cancel_reason(m: &proto::SchedulerMsg) -> Option<proto::CancelReason> {
+        match &m.msg {
+            Some(proto::scheduler_msg::Msg::Cancel(c)) => {
+                proto::CancelReason::try_from(c.reason).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn succeeded() -> SessionReport {
+        SessionReport::Succeeded {
+            outputs_json: "{}".into(),
+        }
+    }
+
+    /// Slice 1b tests #2 and #3: the connection dies before its Ack; the operator
+    /// reconnects and resends. The new Hello finds the task finished (Cancel
+    /// UNKNOWN_TASK), and the duplicate terminal is re-acked on the new reply,
+    /// never applied twice. The slot stays held: the session doesn't release it.
+    #[tokio::test]
+    async fn a_resent_terminal_after_reconnect_is_reacked_not_reapplied() {
+        let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
+        let (h, _, _) = start(mock);
+        let (key, done) = one_dispatched(&h).await;
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 1,
+            reply: tx1.clone(),
+        });
+        h.session(SessionMsg::Report {
+            key: key.clone(),
+            seq: 2,
+            report: succeeded(),
+            reply: tx1,
+        });
+        assert_eq!(outcome(done).await, RunOutcome::Succeeded);
+        let first = rx1.recv().await.unwrap();
+        assert_eq!(
+            first,
+            session::ack(2),
+            "no Cancel for a live Hello, then the ack"
+        );
+        // Connection 1 is gone before the operator saw the ack.
+        h.session(SessionMsg::Closed {
+            key: key.clone(),
+            conn: 1,
+        });
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 2,
+            reply: tx2.clone(),
+        });
+        h.session(SessionMsg::Report {
+            key: key.clone(),
+            seq: 2,
+            report: succeeded(),
+            reply: tx2,
+        });
+        let hello_answer = rx2.recv().await.unwrap();
+        assert_eq!(
+            cancel_reason(&hello_answer),
+            Some(proto::CancelReason::UnknownTask)
+        );
+        assert_eq!(rx2.recv().await.unwrap(), session::ack(2), "re-acked");
+        // The executor future still hangs, so its slot is still held.
+        assert_eq!(h.stats().late_reports.load(Ordering::Relaxed), 0);
+    }
+
+    /// Slice 1b test #4: a second connection with the same Hello replaces the
+    /// first; the old stream gets Cancel{SUPERSEDED}, the new one nothing.
+    #[tokio::test]
+    async fn a_second_hello_supersedes_the_first() {
+        let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
+        let (h, _, _) = start(mock);
+        let (key, _done) = one_dispatched(&h).await;
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 1,
+            reply: tx1,
+        });
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 2,
+            reply: tx2.clone(),
+        });
+        // A stale Closed from connection 1 must not drop connection 2.
+        h.session(SessionMsg::Closed {
+            key: key.clone(),
+            conn: 1,
+        });
+        h.session(SessionMsg::Report {
+            key: key.clone(),
+            seq: 2,
+            report: SessionReport::Started,
+            reply: tx2,
+        });
+        let old = rx1.recv().await.unwrap();
+        assert_eq!(cancel_reason(&old), Some(proto::CancelReason::Superseded));
+        assert_eq!(
+            rx2.recv().await.unwrap(),
+            session::ack(2),
+            "no Cancel on the new one"
+        );
     }
 
     /// Also defect 8: the mock finishes at once, and the waiter still sees it.
