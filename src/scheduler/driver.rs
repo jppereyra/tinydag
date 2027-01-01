@@ -796,12 +796,9 @@ mod tests {
     #[test]
     fn panic_message_reads_every_payload_kind() {
         let catch = |f: fn()| std::panic::catch_unwind(f).unwrap_err();
-        let prev = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {})); // keep test output quiet
         let formatted = catch(|| panic!("{}", 1));
         let literal = catch(|| panic!("lit"));
         let other = catch(|| std::panic::panic_any(5));
-        std::panic::set_hook(prev);
         assert_eq!(super::panic_message(formatted), "1");
         assert_eq!(super::panic_message(literal), "lit");
         assert_eq!(super::panic_message(other), "non-string panic payload");
