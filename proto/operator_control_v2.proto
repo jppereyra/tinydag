@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package operator_control.v2;
+
+// Control protocol v2: one bidirectional stream per task attempt.
+//
+// The operator opens the stream and sends Hello first. Every OperatorMsg
+// carries a per-connection sequence number; the scheduler acks terminals
+// with Ack{seq}. The operator resends a terminal (on this or a new
+// connection) until it is acked, so the scheduler keeps no resend buffer.
+service OperatorControl {
+  rpc Session(stream OperatorMsg) returns (stream SchedulerMsg);
+}
+
+message OperatorMsg {
+  // Increases by one per message on a connection, starting at 1. A resend
+  // on the same connection reuses its seq; a new connection starts over.
+  uint32 seq = 1;
+  oneof msg {
+    Hello hello = 2;
+    Started started = 3;
+    Succeeded succeeded = 4;
+    Failed failed = 5;
+  }
+}
+
+// First message on a stream: names the task attempt this operator runs.
+message Hello {
+  uint32 protocol = 1;   // 2
+  bytes run_id = 2;      // 16 bytes
+  string node_id = 3;
+  fixed64 attempt = 4;
+}
+
+// Self-validation passed; main work is starting.
+message Started {}
+
+message Succeeded {
+  // JSON-encoded map of output names to values. Empty string means "{}".
+  string outputs_json = 1;
+}
+
+enum FailedErrorType {
+  UNSPECIFIED = 0;
+  VALIDATION_FAILED = 1;
+  INVALID_OUTPUT = 2;
+  TASK_FAILED = 3;
+  RUNTIME_ERROR = 4;
+  INVALID_CONFIG = 5;
+  // Stopped by a Cancel from the scheduler.
+  CANCELLED = 6;
+  // Stopped because its deadline passed.
+  TIMED_OUT = 7;
+}
+
+message Failed {
+  FailedErrorType error_type = 1;
+  string message = 2;
+  int32 exit_code = 3;
+}
+
+message SchedulerMsg {
+  oneof msg {
+    Ack ack = 1;
+    Cancel cancel = 2;
+  }
+}
+
+// Cumulative: every message up to and including this seq (on this
+// connection) has been applied. Seqs have no gaps; a gap closes the stream.
+message Ack {
+  uint32 seq = 1;
+}
+
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  // The run or task was cancelled.
+  CANCEL_REASON_REQUESTED = 1;
+  // The scheduler has no live task for this Hello.
+  CANCEL_REASON_UNKNOWN_TASK = 2;
+  // A newer connection said Hello for the same attempt.
+  CANCEL_REASON_SUPERSEDED = 3;
+}
+
+// Stop: SIGTERM the task's process group, SIGKILL after grace_ms, then
+// report Failed{CANCELLED}.
+message Cancel {
+  CancelReason reason = 1;
+  uint32 grace_ms = 2;
+}

@@ -7,6 +7,7 @@ mod plan;
 pub mod python_pool;
 pub mod runner;
 pub mod scheduler;
+pub mod session;
 pub mod telemetry;
 #[cfg(test)]
 mod testing;
