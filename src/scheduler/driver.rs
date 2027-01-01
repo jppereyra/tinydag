@@ -40,6 +40,9 @@ pub struct RunResult {
     pub outcome: RunOutcome,
     /// Every attempt that succeeded, by node id (the last one wins on retry).
     pub outputs: HashMap<String, TaskOutcome>,
+    /// Node ids in the order their success was accepted (a node that ran
+    /// twice, say after a retry, is listed once).
+    pub succeeded: Vec<String>,
     /// The first task failure, with the executor's own error. `None` for a
     /// success, and for a run that was only cancelled.
     pub first_failure: Option<TaskFailure>,
@@ -75,6 +78,7 @@ enum Held {
 #[derive(Default)]
 struct Partial {
     outputs: HashMap<String, TaskOutcome>,
+    succeeded: Vec<String>,
     first_failure: Option<TaskFailure>,
 }
 
@@ -481,8 +485,9 @@ impl Driver {
                 if let Some((r, node_id, Held::Ok(out))) = self.reported.take()
                     && r == run_id
                     && let Some(partial) = self.results.get_mut(&run_id)
+                    && partial.outputs.insert(node_id.clone(), out).is_none()
                 {
-                    partial.outputs.insert(node_id, out);
+                    partial.succeeded.push(node_id);
                 }
             }
             Effect::TaskFailed { run_id, error, .. } => {
@@ -511,6 +516,7 @@ impl Driver {
                     let _ = w.send(RunResult {
                         outcome,
                         outputs: partial.outputs,
+                        succeeded: partial.succeeded,
                         first_failure: partial.first_failure,
                     });
                 }

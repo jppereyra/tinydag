@@ -132,6 +132,22 @@ fn rejected(e: &dyn std::fmt::Display) -> RunError {
     }
 }
 
+/// `runner::run`: one run of `dag` on a core of its own, then the core is shut
+/// down (so nothing outlives the call).
+pub(crate) async fn run_once(
+    dag: Arc<DagDef>,
+    executor: Arc<dyn Executor>,
+) -> Result<RunOutcome, RunError> {
+    let core = api::SchedulerBuilder::new(executor)
+        .caps(CAPS)
+        .build()
+        .await
+        .map_err(|e| rejected(&e))?;
+    let result = run_on(&core, &dag).await;
+    core.shutdown().await;
+    result
+}
+
 /// One run of `dag` on the new core, mapped back to the v0.1 result types.
 async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunError> {
     use self::core::CoreError;
@@ -181,13 +197,8 @@ async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunEr
         .ok_or_else(|| rejected(&"the scheduler stopped"))?;
     let failure = match (result.outcome, result.first_failure) {
         (api::RunOutcome::Succeeded, _) => {
-            // In DAG order, so it's stable; the old runner listed completion order.
-            let succeeded = dag
-                .nodes()
-                .iter()
-                .map(|n| n.id.clone())
-                .filter(|id| result.outputs.contains_key(id))
-                .collect();
+            // Completion order, as the old runner listed it.
+            let succeeded = result.succeeded;
             return Ok(RunOutcome {
                 run_id,
                 dag_id: dag.dag_id().to_string(),
