@@ -433,6 +433,9 @@ impl Driver {
             Err(e) => Held::Err(e),
         };
         self.feed_report(owner, held, input);
+        // The future resolved, so the attempt's processes are gone: free its slot.
+        // Always after the terminal, never before (a stray early one would leak it).
+        let _ = self.feed(Input::Released { task, attempt });
     }
 
     /// Feeds one report's input with its data held (see `reported`): `apply`
@@ -550,6 +553,8 @@ impl Driver {
                     attempt,
                     error,
                 });
+                // Nothing was spawned, so the slot is free right after the verdict.
+                self.follow_ups.push_back(Input::Released { task, attempt });
                 return;
             }
         };

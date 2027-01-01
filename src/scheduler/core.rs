@@ -63,6 +63,15 @@ pub enum Input {
     Cancel {
         run_id: [u8; 16],
     },
+    /// The attempt's process is gone (v1: its executor future resolved; slice 3:
+    /// `Exited`), so its dispatch slot is free. An accepted terminal settles the
+    /// verdict but keeps the slot until this arrives. Idempotent: a second or
+    /// stray one is counted ([`Core::stray_releases`]) and changes nothing.
+    /// The driver feeds it right after the attempt's terminal, never before.
+    Released {
+        task: Handle,
+        attempt: u64,
+    },
     /// Nothing but time passing: fires due timers (every input does that first).
     Tick,
 }
@@ -253,6 +262,11 @@ pub enum CoreError {
 /// - `outputs`: task outputs (Phase 7 writes them to disk);
 /// - `timers`: retry and deadline wake-ups (hints; rebuilt from `deadline_ms`);
 /// - `budget` / `in_use`: dispatch slots (in_use rebuilt from Dispatched rows);
+/// - `releasing`: attempts whose terminal was accepted but whose slot is still held
+///   until `Released` (counted in `in_use`). Keyed by `(idx, gen, attempt)`, not a
+///   row flag: a retry reuses the row and a finished run frees it, both possibly
+///   before `Released`. Restore starts it empty and doesn't count it (phase 3);
+///   phase 8 gives restored holds a grace, then releases them (plan 09);
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
 /// Anything not listed here must live in the region.
@@ -266,6 +280,8 @@ pub struct Core {
     outputs: Outputs,
     budget: u32,
     in_use: u32,
+    releasing: std::collections::BTreeSet<(u32, u32, u64)>,
+    stray_releases: u64,
     last_now: i64,
     clock_steps_back: u64,
 }
@@ -282,6 +298,8 @@ impl Core {
             outputs: Outputs::default(),
             budget: u32::MAX,
             in_use: 0,
+            releasing: std::collections::BTreeSet::new(),
+            stray_releases: 0,
             last_now: 0,
             clock_steps_back: 0,
         })
@@ -340,6 +358,14 @@ impl Core {
                 error,
             } => self.task_failed(task, attempt, error, now, effects),
             Input::Cancel { run_id } => self.cancel(run_id, now, effects),
+            Input::Released { task, attempt } => {
+                if self.releasing.remove(&(task.idx, task.generation, attempt)) {
+                    self.in_use -= 1;
+                } else {
+                    self.stray_releases += 1;
+                }
+                Ok(())
+            }
         };
         // The pump runs inside the tick, after the input, on every path.
         self.pump(now, effects);
@@ -638,7 +664,7 @@ impl Core {
         }
         if row.state == TaskState::TIMING_OUT {
             // The deadline came first: a late success still counts as timed out.
-            self.in_use -= 1;
+            self.hold_slot(t);
             return self.attempt_failed(t, error_code::TIMED_OUT, now, effects);
         }
         let run = self
@@ -646,8 +672,8 @@ impl Core {
             .handle_at(Table::Run, row.run)
             .expect("task's run is live");
         let r = *self.tables.run(run).expect("live");
+        self.hold_slot(t);
         self.tables.task_mut(t).expect("live").state = TaskState::DONE;
-        self.in_use -= 1;
         self.outputs.put(r.run_id, row.node, outputs);
         effects.push(Effect::TaskSucceeded {
             run_id: r.run_id,
@@ -680,6 +706,14 @@ impl Core {
     /// that attempt (re-acked, writes nothing); `StaleTask` for anything else.
     /// A *different* second terminal for the same attempt (a failure after a success,
     /// say) is a duplicate too: the first terminal wins at task level.
+    /// An accepted terminal: the verdict is settled, the slot stays held until
+    /// `Released` for this attempt (read before the row moves on to a retry).
+    fn hold_slot(&mut self, t: Handle) {
+        let attempt = self.tables.task(t).expect("live").attempt;
+        let fresh = self.releasing.insert((t.idx, t.generation, attempt));
+        debug_assert!(fresh, "one terminal per attempt");
+    }
+
     fn in_flight(&self, t: Handle, attempt: u64) -> Result<Option<TaskRow>, CoreError> {
         let row = *self.tables.task(t).ok_or(CoreError::StaleTask)?;
         if row.attempt != attempt {
@@ -718,7 +752,7 @@ impl Core {
             self.tables.task_mut(t).expect("live").error = error;
             return self.task_cancelled(t, now, effects);
         }
-        self.in_use -= 1;
+        self.hold_slot(t);
         let error = if row.state == TaskState::TIMING_OUT {
             error_code::TIMED_OUT // the deadline came first
         } else {
@@ -785,6 +819,7 @@ impl Core {
         now: i64,
         effects: &mut Vec<Effect>,
     ) -> Result<(), CoreError> {
+        self.hold_slot(t);
         let row = self.tables.task_mut(t).expect("checked");
         row.state = TaskState::CANCELLED;
         let run_idx = row.run;
@@ -792,7 +827,6 @@ impl Core {
             .tables
             .handle_at(Table::Run, run_idx)
             .expect("task's run is live");
-        self.in_use -= 1;
         self.tables.run_mut(run).expect("live").remaining -= 1;
         self.finish_if_drained(run, now, effects)
     }
@@ -1056,6 +1090,16 @@ impl Core {
     /// Dispatch slots held right now (attempts dispatched and not yet terminal).
     pub fn in_use(&self) -> u32 {
         self.in_use
+    }
+
+    /// Attempts whose terminal was accepted but whose slot isn't released yet.
+    pub fn releasing(&self) -> usize {
+        self.releasing.len()
+    }
+
+    /// `Released` inputs that matched no held slot (duplicates and strays).
+    pub fn stray_releases(&self) -> u64 {
+        self.stray_releases
     }
 
     /// Output of `node` in a live run (outputs are dropped when the run is freed).
@@ -1609,6 +1653,65 @@ mod tests {
             n2.iter().map(|x| x.0).collect::<Vec<_>>(),
             [2],
             "then the next"
+        );
+    }
+
+    fn released(t: Handle, attempt: u64) -> Input {
+        Input::Released { task: t, attempt }
+    }
+
+    /// Sibilla 008/010: an accepted terminal settles the verdict but the slot stays
+    /// held until `Released`; a second or stray `Released` is a counted no-op.
+    #[test]
+    fn the_slot_is_held_until_released_exactly_once() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        step(&mut c, Input::SetBudget { slots: 1 }, 2);
+        let r = dispatched(&step(&mut c, trig("d", 9), 10));
+        let fx = step(&mut c, ok(r[0].1, 1, 0), 11);
+        assert!(dispatched(&fx).is_empty(), "the slot is still held");
+        assert_eq!(c.tables().task(r[0].1).unwrap().state, TaskState::DONE);
+        assert_eq!((c.in_use, c.releasing()), (1, 1));
+        let n1 = dispatched(&step(&mut c, released(r[0].1, 1), 12));
+        assert_eq!(n1.iter().map(|x| x.0).collect::<Vec<_>>(), [1], "freed");
+        assert_eq!((c.in_use, c.releasing()), (1, 0));
+        // Again, and for an attempt that never held a slot: no-ops, counted.
+        step(&mut c, released(r[0].1, 1), 13);
+        step(&mut c, released(r[0].1, 7), 14);
+        assert_eq!((c.in_use, c.stray_releases()), (1, 2));
+    }
+
+    /// Livia 012: `Released` after the run finished and its rows were freed frees
+    /// the old slot only.
+    #[test]
+    fn a_release_after_the_run_finished_frees_only_its_slot() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(diamond("d")), 1);
+        let r = dispatched(&step(&mut c, trig("d", 9), 10));
+        let mut held = vec![(r[0].1, r[0].2)];
+        let mut next = dispatched(&step(&mut c, ok(r[0].1, r[0].2, 0), 11));
+        let mut now = 12;
+        let mut last = Vec::new();
+        while !next.is_empty() {
+            let (_, t, a) = next.remove(0);
+            held.push((t, a));
+            let fx = step_all(&mut c, ok(t, a, 0), now);
+            now += 1;
+            last = finished(&fx);
+            next.extend(dispatched(&fx));
+        }
+        assert_eq!(last, [([9; 16], RunOutcome::Succeeded)]);
+        assert!(c.runs.is_empty(), "the run's rows are freed");
+        assert_eq!(c.in_use as usize, held.len(), "every slot still held");
+        // A new run reuses the rows before the old releases arrive.
+        let r2 = dispatched(&step(&mut c, trig("d", 8), now));
+        for (t, a) in held {
+            step(&mut c, released(t, a), now);
+        }
+        assert_eq!(c.in_use, 1, "only the new run's root is in flight");
+        assert_eq!(
+            c.tables().task(r2[0].1).unwrap().state,
+            TaskState::DISPATCHED
         );
     }
 
