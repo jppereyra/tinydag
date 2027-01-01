@@ -651,12 +651,6 @@ async fn supervise(
         // that hasn't been waited on.
         let pgid = child.id().expect("just spawned") as i32;
         group = Some(pgid);
-
-        #[cfg(test)]
-        if payload.node_id == test_hooks::PANIC_AFTER_SPAWN {
-            tokio::time::sleep(Duration::from_millis(1500)).await; // let it fork
-            panic!("injected panic after spawn");
-        }
         // Forward stderr through a pipe: a background group writing to a terminal
         // could be stopped by SIGTTOU.
         if let Some(mut err) = child.stderr.take() {
@@ -673,6 +667,13 @@ async fn supervise(
                     source: e,
                 }
             })?;
+        }
+
+        #[cfg(test)]
+        if payload.node_id == test_hooks::PANIC_AFTER_SPAWN {
+            // After the payload is delivered, so the operator runs and forks.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            panic!("injected panic after spawn");
         }
 
         let start = Instant::now();

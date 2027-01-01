@@ -371,7 +371,7 @@ build(cfg, a)
         let dag = compile_dag(&format!(
             r#"
 cfg = config(name="unwind")
-a = bash_operator("{PANIC_AFTER_SPAWN}", cmd="ps -o pgid= -p $$ > {f}; sleep 300 & sleep 300", inputs=[], outputs=[])
+a = bash_operator("{PANIC_AFTER_SPAWN}", cmd="cut -d' ' -f5 /proc/$$/stat > {f}; sleep 300 & sleep 300", inputs=[], outputs=[])
 build(cfg, a)
 "#,
             f = pgid_file.display()
