@@ -66,7 +66,8 @@ message SchedulerMsg {
   }
 }
 
-// The message with this seq (on this connection) has been applied.
+// Cumulative: every message up to and including this seq (on this
+// connection) has been applied. Seqs have no gaps; a gap closes the stream.
 message Ack {
   uint32 seq = 1;
 }

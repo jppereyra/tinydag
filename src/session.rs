@@ -72,6 +72,9 @@ pub enum CloseReason {
     BadRunId,
     /// A message with no body.
     Empty,
+    /// A seq that skips ahead (or a first seq other than 1). Acks are
+    /// cumulative, so forwarding past a gap would ack messages never delivered.
+    SeqGap,
 }
 
 /// Transport state of one operator connection.
@@ -112,8 +115,15 @@ impl Connection {
         let Some(msg) = m.msg else {
             return Step::Close(CloseReason::Empty);
         };
+        // Dedup before anything else: a resent Hello (seq <= last) is dropped,
+        // while a second Hello with a fresh seq closes as DuplicateHello.
+        // Keep this order.
+        let expected = self.last_seq.map_or(1, |last| last.wrapping_add(1));
         if self.last_seq.is_some_and(|last| m.seq <= last) {
             return Step::Drop;
+        }
+        if m.seq != expected {
+            return Step::Close(CloseReason::SeqGap);
         }
         let step = match (msg, &self.key) {
             (Msg::Hello(h), None) => {
@@ -340,6 +350,21 @@ mod tests {
             })),
             Some(cancel(CancelReason::UnknownTask, 0))
         );
+    }
+
+    /// Livia 005: acks are cumulative, so a skipped seq closes the stream
+    /// instead of forwarding past messages never delivered.
+    #[test]
+    fn a_seq_gap_closes_the_stream() {
+        let mut c = Connection::new(0);
+        c.on_message(hello(1));
+        assert!(matches!(c.on_message(started(2)), Step::Forward { .. }));
+        assert_eq!(c.on_message(succeeded(5)), Step::Close(CloseReason::SeqGap));
+
+        let mut c = Connection::new(0);
+        assert_eq!(c.on_message(hello(2)), Step::Close(CloseReason::SeqGap));
+        let mut c = Connection::new(0);
+        assert_eq!(c.on_message(hello(0)), Step::Close(CloseReason::SeqGap));
     }
 
     #[test]
