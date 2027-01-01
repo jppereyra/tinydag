@@ -1646,9 +1646,17 @@ mod tests {
         step(&mut c, Input::Register(diamond("d")), 1);
         step(&mut c, Input::SetBudget { slots: 1 }, 2);
         let r = dispatched(&step(&mut c, trig("d", 9), 10));
-        let n1 = dispatched(&step(&mut c, ok(r[0].1, 1, 0), 11));
+        assert!(
+            dispatched(&step(&mut c, ok(r[0].1, 1, 0), 11)).is_empty(),
+            "held"
+        );
+        let n1 = dispatched(&step(&mut c, released(r[0].1, 1), 11));
         assert_eq!(n1.iter().map(|x| x.0).collect::<Vec<_>>(), [1], "one slot");
-        let n2 = dispatched(&step(&mut c, ok(n1[0].1, 1, 1), 12));
+        assert!(
+            dispatched(&step(&mut c, ok(n1[0].1, 1, 1), 12)).is_empty(),
+            "held"
+        );
+        let n2 = dispatched(&step(&mut c, released(n1[0].1, 1), 12));
         assert_eq!(
             n2.iter().map(|x| x.0).collect::<Vec<_>>(),
             [2],
@@ -1658,6 +1666,20 @@ mod tests {
 
     fn released(t: Handle, attempt: u64) -> Input {
         Input::Released { task: t, attempt }
+    }
+
+    /// Livia 012: after a terminal the slot is still held (`live` in flight plus
+    /// the held ones); releasing every held attempt brings `in_use` to `live`.
+    fn settle(c: &mut Core, live: u32, now: i64) -> Vec<Effect> {
+        assert!(c.releasing() > 0, "a terminal holds its slot");
+        assert_eq!(c.in_use, live + c.releasing() as u32, "held until Released");
+        let held: Vec<_> = c.releasing.iter().copied().collect();
+        let mut fx = Vec::new();
+        for (idx, generation, attempt) in held {
+            fx.extend(step(c, released(Handle { idx, generation }, attempt), now));
+        }
+        assert_eq!((c.in_use, c.releasing()), (live, 0), "released");
+        fx
     }
 
     /// Sibilla 008/010: an accepted terminal settles the verdict but the slot stays
@@ -1782,7 +1804,7 @@ mod tests {
         assert!(finished(&fx).is_empty(), "not drained yet");
         let sink = c.tables().task_handle(c.runs[&[9; 16]], 3).unwrap();
         assert_eq!(c.tables().task(sink).unwrap().state, TaskState::SKIPPED);
-        assert_eq!(c.in_use, 1, "the sibling still holds its slot");
+        settle(&mut c, 1, 12); // the sibling still holds its slot
         // The sibling's success arrives late: it counts as cancelled.
         let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 13);
         assert_eq!(finished(&fx), [([9; 16], RunOutcome::Failed)]);
@@ -1823,7 +1845,7 @@ mod tests {
         assert!(finished(&fx).is_empty());
         let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 14);
         assert_eq!(finished(&fx), [([9; 16], RunOutcome::Cancelled)]);
-        assert_eq!(c.in_use, 0);
+        settle(&mut c, 0, 15);
     }
 
     /// Sibilla's rule (026): first cause wins, and a second stop writes nothing.
@@ -1937,6 +1959,10 @@ mod tests {
         step(&mut c, Input::SetBudget { slots: 3 }, 3);
         let mut flying: Vec<(Handle, u64)> = Vec::new();
         let mut sent: Vec<Input> = Vec::new();
+        // Livia 012: terminals accepted but not yet Released, and ones Released.
+        let mut held: Vec<(Handle, u64)> = Vec::new();
+        let mut freed: Vec<(Handle, u64)> = Vec::new();
+        let mut strays = 0u64;
         let mut next_id = 1u8;
         let mut now = 10;
         let feed = |c: &mut Core, i: Input, flying: &mut Vec<(Handle, u64)>, now: i64| {
@@ -1957,7 +1983,7 @@ mod tests {
         };
         for _ in 0..60 {
             now += 1;
-            match rng.below(5) {
+            match rng.below(7) {
                 0 => {
                     feed(&mut c, trig("d", next_id), &mut flying, now);
                     next_id += 1;
@@ -1971,6 +1997,34 @@ mod tests {
                     };
                     sent.push(i.clone());
                     feed(&mut c, i, &mut flying, now);
+                    held.push((t, a));
+                }
+                // Released, delayed by any number of steps.
+                5 if !held.is_empty() => {
+                    let (t, a) = held.swap_remove(rng.below(held.len()));
+                    feed(&mut c, released(t, a), &mut flying, now);
+                    freed.push((t, a));
+                }
+                // A duplicate or stray Released: counted, no effects.
+                6 => {
+                    let i = match freed.get(rng.below(freed.len() + 1)) {
+                        Some(&(t, a)) => released(t, a),
+                        None => released(
+                            Handle {
+                                idx: 0,
+                                generation: 0,
+                            },
+                            999,
+                        ),
+                    };
+                    let mut fx = Vec::new();
+                    c.handle(i, now, &mut fx).unwrap();
+                    assert!(
+                        dispatched(&fx).is_empty(),
+                        "seed {seed}: a stray dispatched"
+                    );
+                    strays += 1;
+                    assert_eq!(c.stray_releases(), strays, "seed {seed}");
                 }
                 3 if next_id > 1 => {
                     let id = 1 + rng.below(usize::from(next_id - 1)) as u8;
@@ -1985,10 +2039,22 @@ mod tests {
                 }
                 _ => {}
             }
+            assert_eq!(c.releasing(), held.len(), "seed {seed}");
+            assert_eq!(
+                c.in_use as usize,
+                flying.len() + held.len(),
+                "seed {seed}: in_use == in flight + held"
+            );
+            assert!(c.in_use <= 3, "seed {seed}: over budget");
         }
-        while let Some((t, a)) = flying.pop() {
+        while !flying.is_empty() || !held.is_empty() {
             now += 1;
-            feed(&mut c, ok(t, a, 0), &mut flying, now);
+            if let Some((t, a)) = flying.pop() {
+                feed(&mut c, ok(t, a, 0), &mut flying, now);
+                held.push((t, a));
+            } else if let Some((t, a)) = held.pop() {
+                feed(&mut c, released(t, a), &mut flying, now);
+            }
         }
         assert_eq!(c.in_use, 0, "seed {seed}: leaked dispatch slots");
         assert!(c.runs.is_empty(), "seed {seed}: a run never finished");
@@ -2044,7 +2110,7 @@ mod tests {
         let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
         let fx = step(&mut c, fail(d.1, d.2), 11);
         assert!(fx.is_empty(), "no finish, no dispatch: {fx:?}");
-        assert_eq!(c.in_use, 0, "the failed attempt's slot is back");
+        settle(&mut c, 0, 11); // the failed attempt's slot comes back on Released
         assert_eq!(c.tables().task(d.1).unwrap().state, TaskState::RETRY_WAIT);
         assert!(step(&mut c, Input::Tick, 5010).is_empty(), "not yet");
         let again = dispatched(&step(&mut c, Input::Tick, 5011));
@@ -2062,7 +2128,7 @@ mod tests {
         assert_eq!(again.len(), 1, "no delay: dispatched in the same tick");
         let fx = step(&mut c, fail(d.1, again[0].2), 12);
         assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
-        assert_eq!(c.in_use, 0);
+        settle(&mut c, 0, 13); // both attempts held one slot each
     }
 
     /// Livia 037: Cancel{TimedOut} is only a request. The attempt keeps its slot, and
@@ -2083,7 +2149,9 @@ mod tests {
         // The late report (even a success) counts as timed out, then the retry starts.
         let again = dispatched(&step(&mut c, ok(d.1, d.2, 0), 1500));
         assert_eq!(again.len(), 1);
-        assert_eq!(c.in_use, 1, "one slot, one live attempt");
+        // Retry (Livia 012): attempt 1 still holds its slot while attempt 2 runs
+        // on the same row; each is freed by its own Released.
+        settle(&mut c, 1, 1500);
         assert_eq!(c.tables().task(d.1).unwrap().error, error_code::TIMED_OUT);
         assert!(
             c.output([1; 16], 0).is_none(),
@@ -2105,7 +2173,7 @@ mod tests {
         assert!(cancels(&fx).is_empty(), "it was already asked to stop");
         let fx = step(&mut c, fail(d.1, d.2), 1012);
         assert_eq!(finished(&fx), [([1; 16], RunOutcome::Cancelled)]);
-        assert_eq!(c.in_use, 0);
+        settle(&mut c, 0, 1013);
     }
 
     #[test]
@@ -2256,7 +2324,7 @@ mod tests {
                 output_name: "y".into(),
             }
         );
-        assert_eq!(c.in_use(), 1);
+        settle(&mut c, 1, 10_000);
         assert_eq!(c.next_due(), None);
     }
 
