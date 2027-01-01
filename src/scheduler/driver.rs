@@ -180,6 +180,11 @@ impl DriverHandle {
         }
     }
 
+    /// Whether the driver task has stopped (shut down, or its runtime is gone).
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     pub fn stats(&self) -> &DriverStats {
         &self.stats
     }

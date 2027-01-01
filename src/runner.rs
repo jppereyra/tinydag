@@ -51,6 +51,11 @@ pub enum RunError {
     #[error("task '{node_id}' panicked during dispatch: {message}")]
     TaskPanicked { node_id: NodeId, message: String },
 
+    /// The scheduler refused the run or stopped before it finished (an internal
+    /// error: a compiled DAG is never refused).
+    #[error("the scheduler could not run this DAG: {message}")]
+    Rejected { message: String },
+
     #[error(
         "cannot dispatch '{node_id}': predecessor outputs contain duplicate output name '{output_name}'"
     )]

@@ -160,6 +160,12 @@ impl Scheduler {
         self.driver.subscribe()
     }
 
+    /// Whether the scheduler has stopped: shut down, drained, or its tokio
+    /// runtime is gone. A stopped scheduler refuses every call.
+    pub fn is_stopped(&self) -> bool {
+        self.driver.is_closed()
+    }
+
     pub fn stats(&self) -> Stats {
         use std::sync::atomic::Ordering::Relaxed;
         let d = self.driver.stats();
