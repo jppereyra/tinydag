@@ -486,14 +486,10 @@ async fn kill_group_and_wait(child: &mut tokio::process::Child, pgid: i32) {
     }
 }
 
-/// Waits until no process is left in group `pgid`, SIGKILLing what remains. It
-/// probes before every signal, so if the group is already gone it sends nothing
-/// (the id may have been reused). Residual risk: if the leader was the last member,
-/// its group id is free from the moment it is reaped, and another group could take
-/// it in the microseconds before the first probe. Probe-first keeps it to that
-/// window; closing it fully needs a pidfd or a cgroup. Past [`GROUP_EXIT_LIMIT`] it counts an overrun
-/// and keeps waiting.
-/// Polls a future, turning a panic inside it into `Err(payload)`.
+/// Polls a future, turning a panic inside it into `Err(payload)`. The unwind
+/// runs the body's `Drop`s inside the catch, so the failed future holds no live
+/// state afterwards. A `Drop` that panics *during* that unwind aborts the
+/// process; keep attempt-scoped guards non-panicking.
 struct CatchUnwind<F>(std::pin::Pin<Box<F>>);
 
 impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
@@ -522,7 +518,14 @@ pub(crate) mod test_hooks {
     pub const PANIC_AFTER_SPAWN: &str = "panic_after_spawn";
 }
 
-/// Must not panic (it runs on the panic path of `supervise`).
+/// Waits until no process is left in group `pgid`, SIGKILLing what remains. It
+/// probes before every signal, so if the group is already gone it sends nothing
+/// (the id may have been reused). Residual risk: if the leader was the last member,
+/// its group id is free from the moment it is reaped, and another group could take
+/// it in the microseconds before the first probe. Probe-first keeps it to that
+/// window; closing it fully needs a pidfd or a cgroup. Past [`GROUP_EXIT_LIMIT`] it counts an overrun
+/// and keeps waiting.
+/// Must not panic: it runs on the panic path of `supervise`.
 async fn clear_group(pgid: i32) {
     #[cfg(unix)]
     {
