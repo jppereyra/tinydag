@@ -132,6 +132,22 @@ fn rejected(e: &dyn std::fmt::Display) -> RunError {
     }
 }
 
+/// `runner::run`: one run of `dag` on a core of its own, then the core is shut
+/// down (so nothing outlives the call).
+pub(crate) async fn run_once(
+    dag: Arc<DagDef>,
+    executor: Arc<dyn Executor>,
+) -> Result<RunOutcome, RunError> {
+    let core = api::SchedulerBuilder::new(executor)
+        .caps(CAPS)
+        .build()
+        .await
+        .map_err(|e| rejected(&e))?;
+    let result = run_on(&core, &dag).await;
+    core.shutdown().await;
+    result
+}
+
 /// One run of `dag` on the new core, mapped back to the v0.1 result types.
 async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunError> {
     use self::core::CoreError;

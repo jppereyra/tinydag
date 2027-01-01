@@ -85,10 +85,12 @@ pub enum RunError {
 )]
 pub async fn run(config: RunConfig) -> Result<RunOutcome, RunError> {
     let start = Instant::now();
-    let run_id = make_run_id();
-    tracing::Span::current().record("run.id", run_id.as_str());
-
-    let result = run_inner(run_id, config).await;
+    // The run goes through the new core (a one-shot scheduler). Its run id is
+    // known once the run ends; recorded on the span then.
+    let result = crate::scheduler::run_once(config.dag, config.executor).await;
+    if let Ok(outcome) = &result {
+        tracing::Span::current().record("run.id", outcome.run_id.as_str());
+    }
 
     let status = if result.is_ok() { "success" } else { "failure" };
 
@@ -108,6 +110,7 @@ pub async fn run(config: RunConfig) -> Result<RunOutcome, RunError> {
     result
 }
 
+#[allow(dead_code)] // the old loop; deleted in 6c
 async fn run_inner(run_id: String, config: RunConfig) -> Result<RunOutcome, RunError> {
     let plan = Plan::new(config.dag);
     let dag = plan.dag();
@@ -281,6 +284,7 @@ pub(crate) fn trigger_type_str(trigger: &Trigger) -> &'static str {
 
 /// The panic payload of a failed task, as text. Tasks are never aborted here,
 /// so a join error is always a panic.
+#[allow(dead_code)] // deleted with run_inner in 6c
 fn panic_message(e: tokio::task::JoinError) -> String {
     match e.try_into_panic() {
         Ok(payload) => payload
@@ -292,6 +296,7 @@ fn panic_message(e: tokio::task::JoinError) -> String {
     }
 }
 
+#[allow(dead_code)] // deleted with run_inner in 6c
 fn make_run_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
