@@ -1375,6 +1375,120 @@ mod tests {
         assert!(t.pipe(h2).is_some());
     }
 
+    /// Plan phase 1: random alloc/free against a model. Every live handle
+    /// resolves, every freed handle stays stale (and can't be freed again), live
+    /// slots are distinct, counts match, and a run's task block goes with it.
+    /// Seeded xorshift instead of proptest: no new dependency, same cases every run.
+    #[test]
+    fn random_alloc_free_matches_a_model() {
+        const CAP: u32 = 8;
+        let kinds = [Table::Pipe, Table::Dag, Table::Run];
+        for seed in 1..=32u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut rand = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let mut t = open(Caps {
+                pipe: CAP,
+                dag: CAP,
+                run: CAP,
+                task: 64,
+            })
+            .unwrap();
+            let mut live: [Vec<Handle>; 3] = Default::default();
+            let mut stale: [Vec<Handle>; 3] = Default::default();
+            // Runs with a task block: (run, first task handle).
+            let mut blocks: Vec<(Handle, Handle)> = Vec::new();
+            let mut old_tasks: Vec<Handle> = Vec::new();
+            for step in 0..2_000 {
+                let k = rand(3) as usize;
+                let table = kinds[k];
+                let ctx = format!("seed {seed} step {step} {table:?}");
+                match rand(4) {
+                    // Alloc (weighted a bit above free so tables fill up).
+                    0 | 1 => {
+                        let full = live[k].len() as u32 == CAP;
+                        assert_eq!(t.can_alloc(table), !full, "{ctx}");
+                        match t.alloc(table) {
+                            Ok(h) => {
+                                assert!(!full, "{ctx}: alloc past cap");
+                                assert!(
+                                    live[k].iter().all(|l| l.idx != h.idx),
+                                    "{ctx}: slot handed out twice"
+                                );
+                                live[k].push(h);
+                            }
+                            Err(e) => assert!(full, "{ctx}: {e:?} with room"),
+                        }
+                    }
+                    2 if !live[k].is_empty() => {
+                        let h = live[k].swap_remove(rand(live[k].len() as u64) as usize);
+                        t.free(table, h).unwrap();
+                        stale[k].push(h);
+                        // Only runs own blocks; a Dag handle can equal a run's by value.
+                        if table == Table::Run
+                            && let Some(i) = blocks.iter().position(|(r, _)| *r == h)
+                        {
+                            old_tasks.push(blocks.swap_remove(i).1);
+                        }
+                    }
+                    // Give a live run without one a task block.
+                    3 if table == Table::Run => {
+                        let free_run = live[k]
+                            .iter()
+                            .copied()
+                            .find(|r| blocks.iter().all(|(b, _)| b != r));
+                        let nodes = 1 + rand(4) as usize;
+                        if let Some(r) = free_run
+                            && t.can_start_tasks(nodes)
+                        {
+                            t.start_tasks(r, nodes).unwrap();
+                            let first = t.task_handle(r, 0).expect("first task");
+                            blocks.push((r, first));
+                        }
+                    }
+                    _ => {}
+                }
+                for (k, table) in kinds.iter().enumerate() {
+                    for h in &live[k] {
+                        assert!(t.is_current(*table, *h), "{ctx}: live {h:?} lost");
+                        assert_eq!(t.handle_at(*table, h.idx), Some(*h), "{ctx}");
+                    }
+                    for h in &stale[k] {
+                        assert!(!t.is_current(*table, *h), "{ctx}: freed {h:?} resolves");
+                    }
+                    assert_eq!(
+                        t.hdr().alloc[*table as usize].live,
+                        live[k].len() as u32,
+                        "{ctx}: live count"
+                    );
+                }
+                for (r, task) in &blocks {
+                    assert!(t.is_current(Table::Task, *task), "{ctx}: task of {r:?}");
+                }
+                for task in &old_tasks {
+                    assert!(
+                        !t.is_current(Table::Task, *task),
+                        "{ctx}: task outlived run"
+                    );
+                }
+            }
+            // Freed handles can't be freed again.
+            for (k, table) in kinds.iter().enumerate() {
+                for h in &stale[k] {
+                    assert_eq!(
+                        t.free(*table, *h),
+                        Err(AllocError::NotLive { idx: h.idx }),
+                        "seed {seed}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn tables_do_not_share_slots() {
         let mut t = open(caps(2)).unwrap();
