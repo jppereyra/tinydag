@@ -32,6 +32,7 @@ Deviations from the plan so far:
 - The tokio `signal` feature moves to Phase 5, where `serve` first uses it.
 - Defect 3 (cancellation) is partly done: aborting a dispatch now sends SIGTERM to its operator (`1c159e3`). The full cancel path arrives with Session v2 in Phase 3.
 - `run.id` is recorded only on success: `RunError` carries no run id (a known gap, in the CHANGELOG). Phase 2 leaves it open; revisit with proto v2 in Phase 3.
+- Slot release is its own event (phase 3): an accepted terminal settles the verdict, and `Input::Released` (v1: the executor future resolved; later `Exited`/`SpawnFailed`) frees the dispatch slot. Held slots live in loop memory keyed by `(idx, gen, attempt)`. Restore starts them empty and doesn't count them; **phase 8 rule:** restored holds get the Unknown-row grace, then are released.
 - A duplicate `dag_id` within one `tinydag add` is an error, but which file wins depends on compile completion order. Phase 2's registration rework gives re-registration proper semantics.
 
 ## Part 1: Assessment
