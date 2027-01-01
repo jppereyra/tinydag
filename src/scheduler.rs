@@ -143,6 +143,10 @@ pub(crate) async fn run_once(
         .build()
         .await
         .map_err(|e| rejected(&e))?;
+    // If the caller drops this future mid-run, `shutdown` below never runs, but
+    // `core` is the last `api::Scheduler` clone, and dropping it cancels every
+    // run in the background (see `api::Scheduler::shutdown`), so nothing leaks
+    // while the runtime lives.
     let result = run_on(&core, &dag).await;
     core.shutdown().await;
     result
@@ -349,6 +353,35 @@ build(cfg, a)
             .unwrap();
         assert_eq!(outcome.succeeded, vec!["a"]);
         assert_eq!(outcome.run_id.len(), 32);
+    }
+
+    /// Livia 130: a node that fails, retries and succeeds is listed once.
+    #[tokio::test]
+    async fn a_retried_node_is_listed_once_in_succeeded() {
+        use crate::dag::{Edge, Node};
+        use crate::testing::{MockBehavior, MockExecutor};
+        let node = |id: &str| Node {
+            id: id.to_string(),
+            task_ref: crate::operators::TaskRef::stub(),
+            retry: Default::default(),
+            timeout_secs: None,
+            inputs: vec![],
+            outputs: vec![],
+        };
+        let mut d = DagDef::new("retry");
+        d.nodes = vec![node("r"), node("b")];
+        d.nodes[0].retry.max_attempts = 2;
+        d.edges = vec![Edge {
+            from: "r".to_string(),
+            to: "b".to_string(),
+        }];
+        d.version_hash = d.compute_version_hash();
+        let mock =
+            Arc::new(MockExecutor::new().with("r", MockBehavior::FailFirst { times: 1, code: 1 }));
+        let outcome = run_once(Arc::new(d), mock.clone()).await.unwrap();
+        assert_eq!(mock.dispatch_order(), vec!["r", "r", "b"], "r was retried");
+        assert_eq!(outcome.succeeded.len(), 2);
+        assert_eq!(outcome.succeeded, vec!["r", "b"]);
     }
 
     /// Two runs of one DAG: the second finds it already in the core.
