@@ -485,10 +485,9 @@ impl Driver {
                 if let Some((r, node_id, Held::Ok(out))) = self.reported.take()
                     && r == run_id
                     && let Some(partial) = self.results.get_mut(&run_id)
+                    && partial.outputs.insert(node_id.clone(), out).is_none()
                 {
-                    if partial.outputs.insert(node_id.clone(), out).is_none() {
-                        partial.succeeded.push(node_id);
-                    }
+                    partial.succeeded.push(node_id);
                 }
             }
             Effect::TaskFailed { run_id, error, .. } => {
