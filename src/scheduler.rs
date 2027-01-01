@@ -48,6 +48,12 @@ const CAPS: Caps = Caps {
     task: 8192,
 };
 
+// A run's task rows come in one block of at most MAX_NODES_PER_RUN rows, and
+// the core refuses bigger DAGs (`TooManyNodes`) at register. So any DAG the
+// core accepts fits in an empty task table: `TaskCapacity` always clears once
+// other runs finish, and the wait in `run_on` can't hang on one huge DAG.
+const _: () = assert!(self::region::MAX_NODES_PER_RUN as u32 <= CAPS.task);
+
 #[derive(Debug, thiserror::Error)]
 pub enum RegisterError {
     #[error("DAG '{0}' is already registered with the scheduler")]
@@ -130,29 +136,30 @@ fn rejected(e: &dyn std::fmt::Display) -> RunError {
 async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunError> {
     use self::core::CoreError;
     match core.register(dag.clone()).await {
-        Ok(()) => {
-            // The v0.1 API runs any number of a DAG's runs at once.
-            let unlimited = self::core::Limits {
-                max_active: u32::MAX,
-                max_queued: 0,
-                overlap: self::region::Overlap::ALLOW,
-            };
-            core.set_limits(dag.dag_id(), unlimited)
-                .await
-                .map_err(|e| rejected(&e))?;
-        }
-        Err(CoreError::DuplicateDagId(_)) => {} // registered by an earlier run
+        Ok(()) | Err(CoreError::DuplicateDagId(_)) => {} // or by an earlier run
         Err(e) => return Err(rejected(&e)),
     }
+    // The v0.1 API runs any number of a DAG's runs at once. Set on every run
+    // (it's idempotent), so a failed set on one run can't leave the rest
+    // retrying Overlap forever.
+    let unlimited = self::core::Limits {
+        max_active: u32::MAX,
+        max_queued: 0,
+        overlap: self::region::Overlap::ALLOW,
+    };
+    core.set_limits(dag.dag_id(), unlimited)
+        .await
+        .map_err(|e| rejected(&e))?;
     // The core has finite run and task rows; the v0.1 API had no limit. When
     // they're full, wait for a run to finish (or a short tick) and try again,
-    // so `batch --run-now` over many files runs them all, some later.
+    // so `batch --run-now` over many files runs them all, some later. Not FIFO:
+    // under steady load one waiter can lose every race; a batch still drains.
     let mut finished = core.subscribe();
     let handle = loop {
         match core.trigger(dag.dag_id()).await {
             Ok(h) => break h,
-            // Overlap: a concurrent first run registered the DAG but hasn't set
-            // ALLOW yet; once it has, Overlap can't happen, so retrying is safe.
+            // Overlap: this run's own set_limits already landed, so only a run
+            // that raced the very first register can see it, once.
             Err(CoreError::RunCapacity | CoreError::TaskCapacity | CoreError::Overlap(_)) => {
                 let wait_for_a_finish = async {
                     while let Ok(e) = finished.recv().await {
@@ -480,15 +487,39 @@ build(cfg, a)
         );
     }
 
-    /// Livia 110: more runs at once than the core has run rows (256) all
-    /// finish; the extra ones wait for a free row instead of failing.
+    /// Livia 110 + 124: with every run held, the core fills to its run rows;
+    /// the extras wait (not fail), and once released, all of them finish.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn more_runs_than_run_rows_all_finish() {
-        let n = CAPS.run as usize + 44;
-        let scheduler = Scheduler::new(Arc::new(crate::testing::MockExecutor::new()));
+    async fn runs_past_the_run_rows_wait_then_all_finish() {
+        let cap = CAPS.run as usize;
+        let n = cap + 44;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mock = Arc::new(
+            crate::testing::MockExecutor::new()
+                .with("a", crate::testing::MockBehavior::Gate(Arc::clone(&gate))),
+        );
+        let scheduler = Scheduler::new(mock.clone());
         scheduler.register(one_node("many")).unwrap();
         let handles: Vec<_> = (0..n).map(|_| scheduler.trigger("many").unwrap()).collect();
-        let outcomes = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while mock.dispatch_order().len() < cap {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the core fills up");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            mock.dispatch_order().len(),
+            cap,
+            "no run past the rows started"
+        );
+        assert!(
+            handles.iter().all(|h| !h.is_finished()),
+            "the extras wait, not fail"
+        );
+        gate.add_permits(n);
+        let ok = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             let mut ok = 0;
             for h in handles {
                 if h.await.unwrap().is_ok() {
@@ -499,6 +530,7 @@ build(cfg, a)
         })
         .await
         .expect("all runs finish");
-        assert_eq!(outcomes, n);
+        assert_eq!(ok, n);
+        assert_eq!(mock.dispatch_order().len(), n);
     }
 }

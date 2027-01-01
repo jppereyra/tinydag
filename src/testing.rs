@@ -27,6 +27,8 @@ pub(crate) enum MockBehavior {
     /// Waits for its token, then reports *success* (a late success after a
     /// deadline or cancel).
     SucceedWhenCancelled,
+    /// Waits for one permit from the gate, then succeeds.
+    Gate(std::sync::Arc<tokio::sync::Semaphore>),
 }
 
 /// An in-memory [`Executor`] that records every dispatch and answers from a
@@ -121,6 +123,14 @@ impl Executor for MockExecutor {
                 outputs: HashMap::new(),
                 exit_code: Some(0),
             }),
+            MockBehavior::Gate(gate) => {
+                gate.acquire().await.expect("gate open").forget();
+                Ok(TaskOutcome {
+                    node_id,
+                    outputs: HashMap::new(),
+                    exit_code: Some(0),
+                })
+            }
             MockBehavior::SucceedWhenCancelled => {
                 let mut cancel = cancel;
                 cancel.cancelled().await;
