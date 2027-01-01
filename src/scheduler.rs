@@ -356,4 +356,92 @@ build(cfg, a)
         let err = scheduler.register(last).unwrap_err();
         assert!(matches!(err, RegisterError::Full(ref id) if id == "one-too-many"));
     }
+
+    /// Sibilla 114 / Livia 115 (3): a LocalExecutor panic after spawn clears the
+    /// whole group, grandchild included, *before* the scheduler sees the verdict;
+    /// the attempt fails PANICKED once, nothing is stuck.
+    #[tokio::test]
+    async fn a_local_panic_clears_the_group_before_the_verdict() {
+        use crate::executor::test_hooks::PANIC_AFTER_SPAWN;
+        use crate::scheduler::core::error_code;
+        let dir = std::env::temp_dir().join(format!("tinydag-unwind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pgid_file = dir.join("pgid");
+        let _ = std::fs::remove_file(&pgid_file);
+        let dag = compile_dag(&format!(
+            r#"
+cfg = config(name="unwind")
+a = bash_operator("{PANIC_AFTER_SPAWN}", cmd="ps -o pgid= -p $$ > {f}; sleep 300 & sleep 300", inputs=[], outputs=[])
+build(cfg, a)
+"#,
+            f = pgid_file.display()
+        ));
+        let core = api::SchedulerBuilder::new(bash_executor().await)
+            .build()
+            .await
+            .unwrap();
+        core.register(dag).await.unwrap();
+        let mut events = core.subscribe();
+        let run = core.trigger("unwind").await.unwrap();
+        let mut dispatched = 0;
+        let probed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match events.recv().await.expect("event") {
+                    api::Event::TaskDispatched { .. } => dispatched += 1,
+                    api::Event::TaskFailed { code, .. } if code == error_code::PANICKED => {
+                        // Right at the verdict: the group must already be gone.
+                        let pgid: i32 = std::fs::read_to_string(&pgid_file)
+                            .expect("the operator wrote its pgid")
+                            .trim()
+                            .parse()
+                            .unwrap();
+                        let alive = unsafe { libc::killpg(pgid, 0) } == 0;
+                        let esrch =
+                            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                        return (alive, esrch);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("a PANICKED verdict");
+        assert_eq!(probed, (false, true), "the group (grandchild too) is gone");
+        let r = run.wait().await.unwrap();
+        assert_eq!(r.outcome, api::RunOutcome::Failed);
+        assert!(matches!(
+            r.first_failure.unwrap().cause,
+            api::FailureCause::Panicked(_)
+        ));
+        assert_eq!(dispatched, 1, "never retried");
+        assert_eq!(core.stats().stuck_attempts, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sibilla 114: a panic before the spawn is contained too (no processes).
+    #[tokio::test]
+    async fn a_local_panic_before_spawn_fails_the_run() {
+        use crate::executor::test_hooks::PANIC_BEFORE_SPAWN;
+        let dag = compile_dag(&format!(
+            r#"
+cfg = config(name="early")
+a = bash_operator("{PANIC_BEFORE_SPAWN}", cmd="true", inputs=[], outputs=[])
+build(cfg, a)
+"#
+        ));
+        let scheduler = Scheduler::new(bash_executor().await);
+        scheduler.register(dag).unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            scheduler.trigger("early").unwrap(),
+        )
+        .await
+        .expect("no hang")
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(err, RunError::TaskPanicked { ref node_id, .. } if node_id == PANIC_BEFORE_SPAWN),
+            "{err:?}"
+        );
+    }
 }
