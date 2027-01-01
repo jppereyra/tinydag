@@ -1428,7 +1428,10 @@ mod tests {
                         let h = live[k].swap_remove(rand(live[k].len() as u64) as usize);
                         t.free(table, h).unwrap();
                         stale[k].push(h);
-                        if let Some(i) = blocks.iter().position(|(r, _)| *r == h) {
+                        // Only runs own blocks; a Dag handle can equal a run's by value.
+                        if table == Table::Run
+                            && let Some(i) = blocks.iter().position(|(r, _)| *r == h)
+                        {
                             old_tasks.push(blocks.swap_remove(i).1);
                         }
                     }
