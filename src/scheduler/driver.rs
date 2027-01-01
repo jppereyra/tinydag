@@ -747,9 +747,10 @@ fn session_terminal(
                     };
                     return (Held::Ok(out), input);
                 }
+                // The operator sent garbage: a runtime error, not the task's own.
                 Err(e) => ExecutorError::TaskFailed {
                     node_id,
-                    kind: FailureKind::Unspecified,
+                    kind: FailureKind::RuntimeError,
                     code: 0,
                     message: format!("invalid outputs: {e}"),
                 },
@@ -902,8 +903,8 @@ mod tests {
 
     /// Slice 1b tests #2 and #3: the connection dies before its Ack; the operator
     /// reconnects and resends. The new Hello finds the task finished (Cancel
-    /// UNKNOWN_TASK), and the duplicate terminal is re-acked on the new reply,
-    /// never applied twice. The slot stays held: the session doesn't release it.
+    /// UNKNOWN_TASK), and the duplicate terminal is dropped by the driver (the
+    /// first terminal took its route) and re-acked on the new reply. The slot stays held: the session doesn't release it.
     #[tokio::test]
     async fn a_resent_terminal_after_reconnect_is_reacked_not_reapplied() {
         let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
@@ -953,6 +954,60 @@ mod tests {
         assert_eq!(rx2.recv().await.unwrap(), session::ack(2), "re-acked");
         // The executor future still hangs, so its slot is still held.
         assert_eq!(h.stats().late_reports.load(Ordering::Relaxed), 0);
+    }
+
+    /// Sibilla 008 / Livia 021: the session terminal settles the verdict but the
+    /// slot stays held until the v1 executor future resolves; then it's freed
+    /// (the future's own result is a late report: the run's rows are gone).
+    #[tokio::test]
+    async fn a_session_terminal_keeps_the_slot_until_the_future_resolves() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mock = MockExecutor::new().with("a", MockBehavior::Gate(gate.clone()));
+        let (h, _, _) = start(mock);
+        h.input(Input::SetBudget { slots: 1 }).await.unwrap();
+        let (key, done) = one_dispatched(&h).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 1,
+            reply: tx.clone(),
+        });
+        h.session(SessionMsg::Report {
+            key,
+            seq: 2,
+            report: succeeded(),
+            reply: tx,
+        });
+        assert_eq!(
+            outcome(done).await,
+            RunOutcome::Succeeded,
+            "verdict from the session"
+        );
+        assert_eq!(rx.recv().await.unwrap(), session::ack(2));
+        // Another DAG needs the one slot: it waits while `a`'s future still runs.
+        h.input(Input::Register(dag("two", &[("b", &[], &[])], &[])))
+            .await
+            .unwrap();
+        let two = h.trigger("two", [4; 16]).await.unwrap();
+        let mut two = Box::pin(two);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut two)
+                .await
+                .is_err(),
+            "the slot is still held"
+        );
+        gate.add_permits(1); // `a`'s future resolves: Released
+        let r = tokio::time::timeout(Duration::from_secs(10), two)
+            .await
+            .expect("freed")
+            .expect("waiter kept");
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+        h.quiesce().await;
+        assert_eq!(
+            h.stats().late_reports.load(Ordering::Relaxed),
+            1,
+            "the future's result"
+        );
     }
 
     /// Slice 1b test #4: a second connection with the same Hello replaces the
