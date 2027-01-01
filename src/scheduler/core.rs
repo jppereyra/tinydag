@@ -1808,7 +1808,7 @@ mod tests {
         // The sibling's success arrives late: it counts as cancelled.
         let fx = step(&mut c, ok(mid[1].1, mid[1].2, 0), 13);
         assert_eq!(finished(&fx), [([9; 16], RunOutcome::Failed)]);
-        assert_eq!(c.in_use, 0);
+        settle(&mut c, 0, 13);
         assert!(
             c.output([9; 16], 2).is_none(),
             "outputs dropped with the run"
@@ -2161,7 +2161,7 @@ mod tests {
         assert_eq!(timed_out(&step(&mut c, Input::Tick, 2500)), [again[0].2]);
         let fx = step(&mut c, fail(d.1, again[0].2), 2501);
         assert_eq!(finished(&fx), [([1; 16], RunOutcome::Failed)]);
-        assert_eq!(c.in_use, 0);
+        settle(&mut c, 0, 2501);
     }
 
     #[test]
