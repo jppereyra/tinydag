@@ -52,6 +52,8 @@ const CAPS: Caps = Caps {
 pub enum RegisterError {
     #[error("DAG '{0}' is already registered with the scheduler")]
     DuplicateDagId(String),
+    /// Best-effort under concurrent `register`s: two threads racing at the
+    /// limit can both get in, and the extra DAG then fails at `trigger`.
     #[error("scheduler is full: no free pipeline or DAG slot for '{0}' (limit {limit})", limit = CAPS.dag)]
     Full(String),
 }
@@ -128,10 +130,43 @@ fn rejected(e: &dyn std::fmt::Display) -> RunError {
 async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunError> {
     use self::core::CoreError;
     match core.register(dag.clone()).await {
-        Ok(()) | Err(CoreError::DuplicateDagId(_)) => {} // registered by an earlier run
+        Ok(()) => {
+            // The v0.1 API runs any number of a DAG's runs at once.
+            let unlimited = self::core::Limits {
+                max_active: u32::MAX,
+                max_queued: 0,
+                overlap: self::region::Overlap::ALLOW,
+            };
+            core.set_limits(dag.dag_id(), unlimited)
+                .await
+                .map_err(|e| rejected(&e))?;
+        }
+        Err(CoreError::DuplicateDagId(_)) => {} // registered by an earlier run
         Err(e) => return Err(rejected(&e)),
     }
-    let handle = core.trigger(dag.dag_id()).await.map_err(|e| rejected(&e))?;
+    // The core has finite run and task rows; the v0.1 API had no limit. When
+    // they're full, wait for a run to finish (or a short tick) and try again,
+    // so `batch --run-now` over many files runs them all, some later.
+    let mut finished = core.subscribe();
+    let handle = loop {
+        match core.trigger(dag.dag_id()).await {
+            Ok(h) => break h,
+            // Overlap: a concurrent first run registered the DAG but hasn't set
+            // ALLOW yet; once it has, Overlap can't happen, so retrying is safe.
+            Err(CoreError::RunCapacity | CoreError::TaskCapacity | CoreError::Overlap(_)) => {
+                let wait_for_a_finish = async {
+                    while let Ok(e) = finished.recv().await {
+                        if matches!(e, api::Event::RunFinished { .. }) {
+                            return;
+                        }
+                    }
+                };
+                let tick = std::time::Duration::from_millis(50);
+                let _ = tokio::time::timeout(tick, wait_for_a_finish).await;
+            }
+            Err(e) => return Err(rejected(&e)),
+        }
+    };
     let run_id = handle.run_id().to_string();
     let result = handle
         .wait()
@@ -443,5 +478,27 @@ build(cfg, a)
             matches!(err, RunError::TaskPanicked { ref node_id, .. } if node_id == PANIC_BEFORE_SPAWN),
             "{err:?}"
         );
+    }
+
+    /// Livia 110: more runs at once than the core has run rows (256) all
+    /// finish; the extra ones wait for a free row instead of failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn more_runs_than_run_rows_all_finish() {
+        let n = CAPS.run as usize + 44;
+        let scheduler = Scheduler::new(Arc::new(crate::testing::MockExecutor::new()));
+        scheduler.register(one_node("many")).unwrap();
+        let handles: Vec<_> = (0..n).map(|_| scheduler.trigger("many").unwrap()).collect();
+        let outcomes = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let mut ok = 0;
+            for h in handles {
+                if h.await.unwrap().is_ok() {
+                    ok += 1;
+                }
+            }
+            ok
+        })
+        .await
+        .expect("all runs finish");
+        assert_eq!(outcomes, n);
     }
 }
