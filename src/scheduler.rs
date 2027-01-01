@@ -197,13 +197,8 @@ async fn run_on(core: &api::Scheduler, dag: &DagDef) -> Result<RunOutcome, RunEr
         .ok_or_else(|| rejected(&"the scheduler stopped"))?;
     let failure = match (result.outcome, result.first_failure) {
         (api::RunOutcome::Succeeded, _) => {
-            // In DAG order, so it's stable; the old runner listed completion order.
-            let succeeded = dag
-                .nodes()
-                .iter()
-                .map(|n| n.id.clone())
-                .filter(|id| result.outputs.contains_key(id))
-                .collect();
+            // Completion order, as the old runner listed it.
+            let succeeded = result.succeeded;
             return Ok(RunOutcome {
                 run_id,
                 dag_id: dag.dag_id().to_string(),
