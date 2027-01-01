@@ -31,6 +31,7 @@ Deviations from the plan so far:
 - `tempfile` stays a regular dependency: the `bash -n` check of inline commands uses it outside tests (`src/operators/bash.rs`).
 - The tokio `signal` feature moves to Phase 5, where `serve` first uses it.
 - Defect 3 (cancellation) is partly done: aborting a dispatch now sends SIGTERM to its operator (`1c159e3`). The full cancel path arrives with Session v2 in Phase 3.
+- `run.id` is recorded only on success: `RunError` carries no run id (a known gap, in the CHANGELOG). Phase 2 leaves it open; revisit with proto v2 in Phase 3.
 - A duplicate `dag_id` within one `tinydag add` is an error, but which file wins depends on compile completion order. Phase 2's registration rework gives re-registration proper semantics.
 
 ## Part 1: Assessment
