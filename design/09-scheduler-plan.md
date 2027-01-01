@@ -22,8 +22,10 @@ Decisions the owner has already made (not up for re-litigation):
 |---|---|
 | 0a Refactors, no behaviour change | Done: `1576b00`, `4849f2f`, `02f2cc9` |
 | 0b Defect fixes on the unary protocol | Done: `25ba055` … `7075b3d` (one commit per defect, see Part 1) |
-| 1 Region | Next |
-| 2–10 | Not started |
+| 1 Region | Done: `97341f0` … (slices, see git log for `src/scheduler/region.rs`) |
+| 2 Core loop, manual runs | Done: `a640e59` … `1738958` (#42 deleted the old run loop; `runner::run` and `Scheduler` are wrappers over the core) |
+| 3 Session v2 | Next |
+| 4–10 | Not started |
 
 Deviations from the plan so far:
 - `tempfile` stays a regular dependency: the `bash -n` check of inline commands uses it outside tests (`src/operators/bash.rs`).
@@ -256,8 +258,8 @@ s.quiesce().await; s.shutdown(Shutdown::Drain { timeout } | Shutdown::Abort).awa
 |---|---|---|---|---|
 | 0a | Refactors, no behaviour change | `Arc<DagDef>` (`scheduler.rs:46`); `DagDef: Deserialize` (`dag.rs:79`); `Plan`/CSR used by today's runner (`runner.rs:117-135,159,163`); deterministic roots; `MockExecutor`; tokio `signal`; `tempfile` dev-only | existing tests pass; serde round-trip keeps `version_hash`; dispatch-order determinism test | Done |
 | 0b | Defect fixes on today's unary protocol, one commit + test each | defects 1 (SIGTERM→grace→SIGKILL, PDEATHSIG), 2 (`select!` on `child.wait()`), 4 (keep error_type/message), 5 (drop high-cardinality metric attrs), 6 (`JoinSet`), 7 (cancel siblings on failure), 11 (fan-in rule), 12 (duplicate `dag_id` error), 14 (content-keyed validation caches), 17 (log unknown keys). Defect 15 (exit codes) as its own commit | no process with the task's pgid survives a `sleep 3600` timeout; operator `kill -9` reported in <100 ms; failure with a long sibling finishes promptly | Done |
-| 1 | Region | `src/scheduler/region.rs`: header, chunk 0, rows, accessor chokepoint, free lists, size classes, generations | const asserts; pinned `layout_hash`; proptest random alloc/free (live `(idx,gen)` resolve, freed fail); debug test that every `_mut` marks its chunk | Next |
-| 2 | Core loop, manual runs | `core.rs, driver.rs, plan.rs, clock.rs, events.rs, api.rs`; admission/Limits, ring/pump, fail-fast, retries (+ defect 13), outputs, events, `RunHandle`/`RunResult` (defect 8). Runs over a thin adapter around today's `LocalExecutor::dispatch`; `runner::run` and `Scheduler::trigger` stay as wrappers; `batch.rs` ported | ported runner/scheduler/batch tests; MockExecutor + TestClock: diamond, fail-fast with long sibling, retry, duplicate terminal, Overlap error |  |
+| 1 | Region | `src/scheduler/region.rs`: header, chunk 0, rows, accessor chokepoint, free lists, size classes, generations | const asserts; pinned `layout_hash`; proptest random alloc/free (live `(idx,gen)` resolve, freed fail); debug test that every `_mut` marks its chunk | Done |
+| 2 | Core loop, manual runs | `core.rs, driver.rs, plan.rs, clock.rs, events.rs, api.rs`; admission/Limits, ring/pump, fail-fast, retries (+ defect 13), outputs, events, `RunHandle`/`RunResult` (defect 8). Runs over a thin adapter around today's `LocalExecutor::dispatch`; `runner::run` and `Scheduler::trigger` stay as wrappers; `batch.rs` ported | ported runner/scheduler/batch tests; MockExecutor + TestClock: diamond, fail-fast with long sibling, retry, duplicate terminal, Overlap error | Done |
 | 3 | Session v2 + Executor v2 + UDS + cancel | proto v2, `control_server.rs` → `session.rs`, `executor.rs`, `operators/{runtime,bash,python}.rs`; adapter retired (defect 3) | in-process gRPC tests of seq/ack/resend; Cancel → `Failed{CANCELLED}` with no orphan; `Exited` <100 ms; 10k-session burst bench (loop µs, memory per connection) |  |
 | 4 | D2 scripts | `tinydag.toml` root, `TaskRef {rel_path, sha256}` (`bash.rs:39,101`, `python.rs:30`), CAS, `FetchBlob`, materialization | two checkouts → one hash; tampered blob → `INVALID_CONFIG`; empty cache fetches once then hits |  |
 | 5 | Cron wheel + `serve` + drain | `timers.rs, cron.rs, main.rs` (defect 16) | TestClock: fire, miss, catch-up, stale-entry discard; `#[ignore]` bench: 1M entries due at once drain <0.5 s, no iteration >2 ms |  |
