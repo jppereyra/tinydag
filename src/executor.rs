@@ -202,6 +202,11 @@ impl CancelHandle {
     pub fn cancel(&self) {
         self.0.send_replace(true);
     }
+
+    /// Whether `cancel` has been called.
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
 }
 
 impl CancelToken {
