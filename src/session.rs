@@ -15,6 +15,8 @@
 //! Nothing here is wired in yet (phase 3, slice 1).
 
 pub mod proto {
+    // Generated code; same as the v1 modules.
+    #![allow(clippy::all)]
     tonic::include_proto!("operator_control.v2");
 }
 
