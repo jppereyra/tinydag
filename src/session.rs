@@ -196,6 +196,217 @@ pub fn ack(seq: u32) -> SchedulerMsg {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The tonic service (slice 1c)
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{Notify, mpsc};
+
+use crate::scheduler::driver::SessionMsg;
+
+/// Outbound messages one connection may queue. The scheduler only ever sends
+/// cumulative Acks and at most one Cancel per connection, so a full queue means
+/// the client stopped reading (Sibilla 030): the stream is closed, never waited on.
+pub const OUTBOUND_CAP: usize = 16;
+
+/// Largest inbound message accepted (tonic's default, set explicitly so an
+/// operator can't push a huge `outputs_json` into scheduler memory).
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// How a connection's messages reach the scheduler. The driver never waits on
+/// a connection: [`Reply::send`] is `try_send`, and a full queue closes the stream.
+#[derive(Clone, Debug)]
+pub struct Reply {
+    tx: mpsc::Sender<SchedulerMsg>,
+    overflow: Arc<Notify>,
+}
+
+impl Reply {
+    /// A reply handle and its receiving end, with room for `cap` messages.
+    pub fn channel(cap: usize) -> (Reply, mpsc::Receiver<SchedulerMsg>) {
+        let (tx, rx) = mpsc::channel(cap);
+        let overflow = Arc::new(Notify::new());
+        (Reply { tx, overflow }, rx)
+    }
+
+    /// Queues `m` without waiting. A full queue marks the connection for closing.
+    pub fn send(&self, m: SchedulerMsg) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(m) {
+            self.overflow.notify_one();
+        }
+    }
+}
+
+/// Where connections hand their messages (the driver, or a fake in tests).
+pub trait SessionSink: Send + Sync + 'static {
+    fn send(&self, msg: SessionMsg);
+}
+
+/// Sends `Closed` for the connection's bound attempt when dropped: on EOF,
+/// error, a close, the task being aborted or panicking. The only place `Closed`
+/// is ever sent (Livia 029, Sibilla 030), so "every stream end" is structural.
+struct ClosedGuard {
+    sink: Arc<dyn SessionSink>,
+    conn: u64,
+    key: Option<TaskKey>,
+}
+
+impl Drop for ClosedGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.sink.send(SessionMsg::Closed {
+                key,
+                conn: self.conn,
+            });
+        }
+    }
+}
+
+fn cancel_msg(reason: CancelReason) -> SchedulerMsg {
+    SchedulerMsg {
+        msg: Some(scheduler_msg::Msg::Cancel(proto::Cancel {
+            reason: reason as i32,
+            grace_ms: 0,
+        })),
+    }
+}
+
+/// The `Cancel` reason sent before closing, which tells the operator whether to
+/// exit (can't be fixed by retrying) or reconnect.
+pub fn close_reason(r: CloseReason) -> CancelReason {
+    match r {
+        CloseReason::ProtocolMismatch => CancelReason::ProtocolMismatch,
+        CloseReason::BadRunId | CloseReason::DuplicateHello => CancelReason::BadHello,
+        CloseReason::HelloTimeout
+        | CloseReason::NoHello
+        | CloseReason::Empty
+        | CloseReason::SeqGap => CancelReason::StreamError,
+    }
+}
+
+/// `OperatorControl` v2. Loopback for now: any local process can connect, so the
+/// Hello key (16 random `run_id` bytes) is the capability until the UDS endpoint
+/// (0600, slice 4). Never log a full `run_id` from a rejected Hello.
+pub struct Service {
+    sink: Arc<dyn SessionSink>,
+    next_conn: AtomicU64,
+    hello_timeout: Duration,
+}
+
+impl Service {
+    pub fn new(sink: Arc<dyn SessionSink>) -> Self {
+        Service {
+            sink,
+            next_conn: AtomicU64::new(1),
+            hello_timeout: Duration::from_millis(HELLO_TIMEOUT_MS as u64),
+        }
+    }
+
+    /// Shorter Hello deadline (tests).
+    pub fn with_hello_timeout(mut self, d: Duration) -> Self {
+        self.hello_timeout = d;
+        self
+    }
+
+    /// The tonic service, with the inbound size cap set.
+    pub fn into_server(self) -> proto::operator_control_server::OperatorControlServer<Self> {
+        proto::operator_control_server::OperatorControlServer::new(self)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+    }
+}
+
+type Outbound = mpsc::Sender<Result<SchedulerMsg, tonic::Status>>;
+
+/// One connection, start to end. Returns when the stream ends or is closed.
+async fn run_connection(
+    mut inbound: tonic::Streaming<OperatorMsg>,
+    out: Outbound,
+    sink: Arc<dyn SessionSink>,
+    conn: u64,
+    hello_timeout: Duration,
+) {
+    let mut guard = ClosedGuard {
+        sink: Arc::clone(&sink),
+        conn,
+        key: None,
+    };
+    let (reply, mut replies) = Reply::channel(OUTBOUND_CAP);
+    let overflow = Arc::clone(&reply.overflow);
+    let mut c = Connection::new(0);
+    let deadline = tokio::time::sleep(hello_timeout);
+    tokio::pin!(deadline);
+    let close = |out: &Outbound, r: CancelReason| {
+        // Best effort: on a full or gone stream the reason is lost (see proto).
+        let _ = out.try_send(Ok(cancel_msg(r)));
+    };
+    loop {
+        tokio::select! {
+            biased;
+            () = overflow.notified() => {
+                close(&out, CancelReason::StreamError);
+                return;
+            }
+            Some(m) = replies.recv() => {
+                if out.try_send(Ok(m)).is_err() {
+                    return; // the client stopped reading, or is gone
+                }
+            }
+            () = &mut deadline, if c.key().is_none() => {
+                close(&out, close_reason(CloseReason::HelloTimeout));
+                return;
+            }
+            msg = inbound.message() => {
+                let Ok(Some(m)) = msg else {
+                    return; // EOF, a transport error, or an oversize message
+                };
+                match c.on_message(m) {
+                    Step::Bind(key) => {
+                        guard.key = Some(key.clone());
+                        sink.send(SessionMsg::Hello { key, conn, reply: reply.clone() });
+                    }
+                    Step::Forward { seq, report } => {
+                        let key = c.key().expect("forwarded after Hello").clone();
+                        sink.send(SessionMsg::Report { key, seq, report, reply: reply.clone() });
+                    }
+                    Step::Drop => {}
+                    Step::Close(r) => {
+                        close(&out, close_reason(r));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::operator_control_server::OperatorControl for Service {
+    type SessionStream =
+        tokio_stream::wrappers::ReceiverStream<Result<SchedulerMsg, tonic::Status>>;
+
+    async fn session(
+        &self,
+        req: tonic::Request<tonic::Streaming<OperatorMsg>>,
+    ) -> Result<tonic::Response<Self::SessionStream>, tonic::Status> {
+        let (out, rx) = mpsc::channel(OUTBOUND_CAP);
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(run_connection(
+            req.into_inner(),
+            out,
+            Arc::clone(&self.sink),
+            conn,
+            self.hello_timeout,
+        ));
+        Ok(tonic::Response::new(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +576,301 @@ mod tests {
         assert_eq!(c.on_message(hello(2)), Step::Close(CloseReason::SeqGap));
         let mut c = Connection::new(0);
         assert_eq!(c.on_message(hello(0)), Step::Close(CloseReason::SeqGap));
+    }
+
+    // --- slice 1c: the service over a real loopback tonic channel ---
+
+    #[derive(Default)]
+    struct Sink {
+        log: std::sync::Mutex<Vec<&'static str>>,
+        ack: bool,
+    }
+
+    impl SessionSink for Sink {
+        fn send(&self, msg: SessionMsg) {
+            let kind = match &msg {
+                SessionMsg::Hello { .. } => "hello",
+                SessionMsg::Report { .. } => "report",
+                SessionMsg::Closed { .. } => "closed",
+            };
+            self.log.lock().unwrap().push(kind);
+            if let SessionMsg::Report { seq, reply, .. } = msg
+                && self.ack
+            {
+                reply.send(ack(seq));
+            }
+        }
+    }
+
+    impl Sink {
+        fn count(&self, kind: &str) -> usize {
+            self.log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|k| **k == kind)
+                .count()
+        }
+    }
+
+    async fn serve(sink: Arc<Sink>, hello_timeout: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = Service::new(sink)
+            .with_hello_timeout(hello_timeout)
+            .into_server();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        format!("http://{addr}")
+    }
+
+    type Client = proto::operator_control_client::OperatorControlClient<tonic::transport::Channel>;
+
+    /// Opens a stream; returns the sender for operator messages and the replies.
+    async fn open(url: &str) -> (mpsc::Sender<OperatorMsg>, tonic::Streaming<SchedulerMsg>) {
+        let mut client = Client::connect(url.to_string()).await.unwrap();
+        let (tx, rx) = mpsc::channel(256);
+        let replies = client
+            .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        (tx, replies)
+    }
+
+    async fn until(sink: &Sink, kind: &str, n: usize) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sink.count(kind) < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never saw {n} {kind}"));
+    }
+
+    fn reason_of(m: &SchedulerMsg) -> Option<CancelReason> {
+        match &m.msg {
+            Some(scheduler_msg::Msg::Cancel(c)) => CancelReason::try_from(c.reason).ok(),
+            _ => None,
+        }
+    }
+
+    /// Hello, a report, its Ack end to end; the client hanging up sends Closed.
+    #[tokio::test]
+    async fn a_session_round_trip_and_closed_on_hang_up() {
+        let sink = Arc::new(Sink {
+            ack: true,
+            ..Default::default()
+        });
+        let url = serve(sink.clone(), Duration::from_secs(5)).await;
+        let (tx, mut replies) = open(&url).await;
+        tx.send(hello(1)).await.unwrap();
+        tx.send(started(2)).await.unwrap();
+        assert_eq!(replies.message().await.unwrap(), Some(ack(2)));
+        drop(tx);
+        until(&sink, "closed", 1).await;
+        assert_eq!((sink.count("hello"), sink.count("report")), (1, 1));
+    }
+
+    /// A seq gap: a final Cancel{STREAM_ERROR}, the stream ends, Closed is sent.
+    #[tokio::test]
+    async fn a_seq_gap_sends_a_reason_then_closes() {
+        let sink = Arc::new(Sink::default());
+        let url = serve(sink.clone(), Duration::from_secs(5)).await;
+        let (tx, mut replies) = open(&url).await;
+        tx.send(hello(1)).await.unwrap();
+        tx.send(succeeded(5)).await.unwrap();
+        let m = replies.message().await.unwrap().expect("a reason");
+        assert_eq!(reason_of(&m), Some(CancelReason::StreamError));
+        assert!(
+            matches!(replies.message().await, Ok(None) | Err(_)),
+            "stream ended"
+        );
+        until(&sink, "closed", 1).await;
+        assert_eq!(sink.count("report"), 0);
+    }
+
+    /// No Hello within the deadline: a reason, then the stream ends. Nothing was
+    /// bound, so no Closed.
+    #[tokio::test]
+    async fn the_hello_deadline_closes_the_stream() {
+        let sink = Arc::new(Sink::default());
+        let url = serve(sink.clone(), Duration::from_millis(100)).await;
+        let (_tx, mut replies) = open(&url).await;
+        let m = replies.message().await.unwrap().expect("a reason");
+        assert_eq!(reason_of(&m), Some(CancelReason::StreamError));
+        assert!(matches!(replies.message().await, Ok(None) | Err(_)));
+        assert_eq!(sink.count("closed"), 0);
+    }
+
+    /// A protocol mismatch tells the operator to exit, not to reconnect.
+    #[tokio::test]
+    async fn a_protocol_mismatch_says_so() {
+        let sink = Arc::new(Sink::default());
+        let url = serve(sink.clone(), Duration::from_secs(5)).await;
+        let (tx, mut replies) = open(&url).await;
+        let mut h = hello(1);
+        if let Some(Msg::Hello(x)) = &mut h.msg {
+            x.protocol = 3;
+        }
+        tx.send(h).await.unwrap();
+        let m = replies.message().await.unwrap().expect("a reason");
+        assert_eq!(reason_of(&m), Some(CancelReason::ProtocolMismatch));
+    }
+
+    /// Livia 029.2: a client that never reads its replies gets closed; the
+    /// scheduler side never waits on it.
+    #[tokio::test]
+    async fn a_client_that_stops_reading_is_closed() {
+        let sink = Arc::new(Sink {
+            ack: true,
+            ..Default::default()
+        });
+        let url = serve(sink.clone(), Duration::from_secs(5)).await;
+        let (tx, _replies_never_read) = open(&url).await;
+        tx.send(hello(1)).await.unwrap();
+        for seq in 2..2_000u32 {
+            if tx.send(started(seq)).await.is_err() {
+                break;
+            }
+        }
+        until(&sink, "closed", 1).await;
+    }
+
+    /// Livia 029.3: an oversize message is rejected: the stream ends, nothing is
+    /// forwarded, Closed is sent.
+    #[tokio::test]
+    async fn an_oversize_message_closes_the_stream() {
+        let sink = Arc::new(Sink {
+            ack: true,
+            ..Default::default()
+        });
+        let url = serve(sink.clone(), Duration::from_secs(5)).await;
+        let (tx, _replies) = open(&url).await;
+        tx.send(hello(1)).await.unwrap();
+        let big = OperatorMsg {
+            seq: 2,
+            msg: Some(Msg::Succeeded(proto::Succeeded {
+                outputs_json: "x".repeat(MAX_MESSAGE_BYTES + 1),
+            })),
+        };
+        let _ = tx.send(big).await;
+        until(&sink, "closed", 1).await;
+        assert_eq!(sink.count("report"), 0);
+    }
+
+    /// Livia 029.1: an aborted connection task still sends Closed (the guard).
+    #[tokio::test]
+    async fn an_aborted_connection_still_sends_closed() {
+        let sink = Arc::new(Sink::default());
+        let dyn_sink: Arc<dyn SessionSink> = sink.clone();
+        let task = tokio::spawn(async move {
+            let _guard = ClosedGuard {
+                sink: dyn_sink,
+                conn: 1,
+                key: Some(key()),
+            };
+            std::future::pending::<()>().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        until(&sink, "closed", 1).await;
+    }
+
+    /// Sibilla 030.2, the real-tonic half of supersession: a second connection
+    /// replaces the first (which gets Cancel{SUPERSEDED}); the old connection's
+    /// guard then fires `Closed{old conn}`, and the new session stays bound: a gone
+    /// process still waits out its grace, and the new connection's Succeeded wins.
+    #[tokio::test]
+    async fn a_superseded_connection_s_close_leaves_the_new_one_bound() {
+        use crate::dag::{DagDef, Node};
+        use crate::scheduler::clock::TestClock;
+        use crate::scheduler::core::{Core, Input, RunOutcome};
+        use crate::scheduler::driver;
+        use crate::scheduler::events::Event;
+        use crate::scheduler::tables::{Caps, Handle};
+        use crate::testing::{MockBehavior, MockExecutor};
+
+        let core = Core::new(Caps {
+            pipe: 8,
+            dag: 8,
+            run: 8,
+            task: 64,
+        })
+        .unwrap();
+        let mock = Arc::new(MockExecutor::new().with("a", MockBehavior::HangUntilCancelled));
+        let h = driver::spawn(core, mock, Arc::new(TestClock::new(1_000)));
+        let mut d = DagDef::new("one");
+        d.nodes = vec![Node {
+            id: "a".into(),
+            task_ref: crate::operators::TaskRef::stub(),
+            retry: Default::default(),
+            timeout_secs: None,
+            inputs: vec![],
+            outputs: vec![],
+        }];
+        d.version_hash = d.compute_version_hash();
+        let mut ev = h.subscribe();
+        h.input(Input::Register(Arc::new(d))).await.unwrap();
+        let done = h.trigger("one", RUN).await.unwrap();
+        let attempt = loop {
+            if let Event::TaskDispatched { attempt, .. } = ev.recv().await.unwrap() {
+                break attempt;
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = Service::new(Arc::new(h.clone())).into_server();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let url = format!("http://{addr}");
+        let mut hello_n = hello(1);
+        if let Some(Msg::Hello(x)) = &mut hello_n.msg {
+            x.attempt = attempt;
+        }
+        let (tx1, mut replies1) = open(&url).await;
+        tx1.send(hello_n.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await; // bound before the second
+        let (tx2, mut replies2) = open(&url).await;
+        tx2.send(hello_n).await.unwrap();
+        let old = replies1.message().await.unwrap().expect("a Cancel");
+        assert_eq!(reason_of(&old), Some(CancelReason::Superseded));
+        drop(tx1); // the old connection ends: its guard sends Closed{old conn}
+        drop(replies1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The process is gone (a fresh core's first task is row 0). If the old
+        // Closed had counted, the attempt would fail at once; it must wait instead.
+        h.input(Input::Released {
+            task: Handle {
+                idx: 0,
+                generation: 0,
+            },
+            attempt,
+        })
+        .await
+        .unwrap();
+        let mut done = Box::pin(done);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut done)
+                .await
+                .is_err(),
+            "the new session is still bound: grace, not a verdict"
+        );
+        tx2.send(succeeded(2)).await.unwrap();
+        assert_eq!(replies2.message().await.unwrap(), Some(ack(2)));
+        let r = tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("finished")
+            .expect("waiter kept");
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
     }
 
     #[test]

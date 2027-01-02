@@ -80,6 +80,13 @@ enum CancelReason {
   CANCEL_REASON_UNKNOWN_TASK = 2;
   // A newer connection said Hello for the same attempt.
   CANCEL_REASON_SUPERSEDED = 3;
+  // Sent just before the scheduler closes the stream. The operator EXITS on
+  // PROTOCOL_MISMATCH and BAD_HELLO (retrying can't fix them) and reconnects
+  // on STREAM_ERROR. A close with no reason (lost, best-effort) is treated
+  // like STREAM_ERROR: a lost reason costs a reconnect, never a wrong action.
+  CANCEL_REASON_PROTOCOL_MISMATCH = 4;
+  CANCEL_REASON_BAD_HELLO = 5;
+  CANCEL_REASON_STREAM_ERROR = 6;
 }
 
 // Stop: SIGTERM the task's process group, SIGKILL after grace_ms, then
