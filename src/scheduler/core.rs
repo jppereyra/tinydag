@@ -74,6 +74,14 @@ pub enum Input {
         task: Handle,
         attempt: u64,
     },
+    /// The attempt's current operator connection ended (Sibilla 019: the driver
+    /// sends it only for the current connection, after everything that connection
+    /// forwarded). Every terminal it sent is applied by now, so an attempt whose
+    /// process is also gone failed without a report: concluded at once, no grace.
+    SessionClosed {
+        task: Handle,
+        attempt: u64,
+    },
     /// Nothing but time passing: fires due timers (every input does that first).
     Tick,
 }
@@ -272,6 +280,10 @@ pub enum CoreError {
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
 /// Anything not listed here must live in the region.
+/// How long a released (process gone) attempt may still deliver its terminal over
+/// an open session before it fails `EXITED_NO_REPORT` (Sibilla 016).
+pub const EXIT_GRACE_MS: i64 = 1_000;
+
 pub struct Core {
     tables: Tables,
     plans: Vec<Option<Arc<Plan>>>,
@@ -286,6 +298,8 @@ pub struct Core {
     /// Live attempts whose `Released` came before their terminal: slot already
     /// freed, the terminal then holds nothing (and removes the entry).
     released_early: std::collections::BTreeSet<(u32, u32, u64)>,
+    /// Live attempts whose current session has closed (cleared at the terminal).
+    session_closed: std::collections::BTreeSet<(u32, u32, u64)>,
     stray_releases: u64,
     last_now: i64,
     clock_steps_back: u64,
@@ -305,6 +319,7 @@ impl Core {
             in_use: 0,
             releasing: std::collections::BTreeSet::new(),
             released_early: std::collections::BTreeSet::new(),
+            session_closed: std::collections::BTreeSet::new(),
             stray_releases: 0,
             last_now: 0,
             clock_steps_back: 0,
@@ -342,7 +357,7 @@ impl Core {
         let mut due = Vec::new();
         self.timers.drain_due(now, 4096, &mut due);
         for tm in due {
-            self.fire(tm, effects);
+            self.fire(tm, now, effects);
         }
         let result = match input {
             Input::Tick => Ok(()),
@@ -367,12 +382,39 @@ impl Core {
             Input::Released { task, attempt } => {
                 let k = (task.idx, task.generation, attempt);
                 let live = matches!(self.in_flight(task, attempt), Ok(Some(_)));
-                if self.releasing.remove(&k) || (live && self.released_early.insert(k)) {
+                if self.releasing.remove(&k) {
                     self.in_use -= 1;
+                    Ok(())
+                } else if live && self.released_early.insert(k) {
+                    self.in_use -= 1;
+                    if self.session_closed.contains(&k) {
+                        // Nothing more can arrive: fail now (kill -9 meets <100 ms).
+                        self.task_failed(task, attempt, error_code::EXITED_NO_REPORT, now, effects)
+                    } else {
+                        self.timers.schedule(Timer {
+                            due_ms: now + EXIT_GRACE_MS,
+                            kind: TimerKind::ExitGrace,
+                            idx: task.idx,
+                            generation: task.generation,
+                            attempt,
+                        });
+                        Ok(())
+                    }
                 } else {
                     self.stray_releases += 1;
+                    Ok(())
                 }
-                Ok(())
+            }
+            Input::SessionClosed { task, attempt } => {
+                let k = (task.idx, task.generation, attempt);
+                if !matches!(self.in_flight(task, attempt), Ok(Some(_))) {
+                    Ok(()) // its terminal came first: nothing to conclude
+                } else if self.released_early.contains(&k) {
+                    self.task_failed(task, attempt, error_code::EXITED_NO_REPORT, now, effects)
+                } else {
+                    self.session_closed.insert(k);
+                    Ok(())
+                }
             }
         };
         // The pump runs inside the tick, after the input, on every path.
@@ -718,6 +760,7 @@ impl Core {
     /// `Released` for this attempt (read before the row moves on to a retry).
     fn hold_slot(&mut self, t: Handle) {
         let attempt = self.tables.task(t).expect("live").attempt;
+        self.session_closed.remove(&(t.idx, t.generation, attempt));
         if self.released_early.remove(&(t.idx, t.generation, attempt)) {
             return; // the process was gone first: its slot is already free
         }
@@ -953,11 +996,21 @@ impl Core {
     /// Applies one fired timer if the row still agrees (the `Timers` contract):
     /// same generation and attempt, a state that matches the kind, and
     /// `deadline_ms == due_ms`. Anything else is a stale hint and is dropped.
-    fn fire(&mut self, tm: Timer, effects: &mut Vec<Effect>) {
+    fn fire(&mut self, tm: Timer, now: i64, effects: &mut Vec<Effect>) {
         let t = Handle {
             idx: tm.idx,
             generation: tm.generation,
         };
+        if tm.kind == TimerKind::ExitGrace {
+            // Valid only while the attempt is still waiting for its terminal.
+            if self
+                .released_early
+                .contains(&(tm.idx, tm.generation, tm.attempt))
+            {
+                let _ = self.task_failed(t, tm.attempt, error_code::EXITED_NO_REPORT, now, effects);
+            }
+            return;
+        }
         let Some(row) = self.tables.task(t).copied() else {
             return;
         };
@@ -1762,6 +1815,78 @@ mod tests {
             ends.windows(2).all(|w| w[0] == w[1]),
             "same end state: {ends:?}"
         );
+    }
+
+    fn session_closed(t: Handle, attempt: u64) -> Input {
+        Input::SessionClosed { task: t, attempt }
+    }
+
+    /// Slice-3 tests 1 and 2 (Sibilla 016): the process is gone before the
+    /// terminal. Within the grace the terminal applies normally; with silence the
+    /// attempt fails `EXITED_NO_REPORT` when the grace expires.
+    #[test]
+    fn released_early_waits_a_grace_for_the_terminal() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(dag_n("one", 1)), 1);
+        let d = dispatched(&step(&mut c, trig("one", 9), 10))[0];
+        step(&mut c, released(d.1, d.2), 11);
+        assert_eq!((c.in_use, c.released_early()), (0, 1), "slot freed at once");
+        let fx = step_all(&mut c, ok(d.1, d.2, 0), 11 + EXIT_GRACE_MS - 1);
+        assert_eq!(finished(&fx), [([9; 16], RunOutcome::Succeeded)]);
+        assert_eq!((c.in_use, c.released_early(), c.releasing()), (0, 0, 0));
+        assert!(
+            step(&mut c, Input::Tick, 11 + EXIT_GRACE_MS).is_empty(),
+            "stale timer"
+        );
+
+        let d = dispatched(&step(&mut c, trig("one", 8), 2_000))[0];
+        step(&mut c, released(d.1, d.2), 2_001);
+        assert!(finished(&step_all(&mut c, Input::Tick, 2_000 + EXIT_GRACE_MS)).is_empty());
+        let fx = step_all(&mut c, Input::Tick, 2_001 + EXIT_GRACE_MS);
+        assert_eq!(finished(&fx), [([8; 16], RunOutcome::Failed)]);
+        assert_eq!((c.in_use, c.released_early()), (0, 0), "entry removed");
+    }
+
+    /// Livia 017.1: once the session is closed, a gone process fails at once, in
+    /// either order of {SessionClosed, Released}.
+    #[test]
+    fn a_closed_session_and_a_gone_process_fail_at_once() {
+        for closed_first in [true, false] {
+            let mut c = Core::new(caps(8)).unwrap();
+            step(&mut c, Input::Register(dag_n("one", 1)), 1);
+            let d = dispatched(&step(&mut c, trig("one", 9), 10))[0];
+            let (a, b) = if closed_first {
+                (session_closed(d.1, d.2), released(d.1, d.2))
+            } else {
+                (released(d.1, d.2), session_closed(d.1, d.2))
+            };
+            assert!(finished(&step_all(&mut c, a, 11)).is_empty());
+            let fx = step_all(&mut c, b, 11);
+            assert_eq!(
+                finished(&fx),
+                [([9; 16], RunOutcome::Failed)],
+                "{closed_first}"
+            );
+            assert_eq!((c.in_use, c.released_early(), c.releasing()), (0, 0, 0));
+        }
+    }
+
+    /// Livia 017.3 test 6: a terminal after the grace expired (the retry already
+    /// dispatched on the same row) is StaleTask and changes nothing.
+    #[test]
+    fn a_terminal_after_the_grace_is_stale() {
+        let mut c = retry_core(2, 0, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        step(&mut c, released(d.1, d.2), 11);
+        let again = dispatched(&step_all(&mut c, Input::Tick, 11 + EXIT_GRACE_MS));
+        assert_eq!(again.len(), 1, "retried");
+        let mut fx = Vec::new();
+        assert_eq!(
+            c.handle(ok(d.1, d.2, 0), 2_000, &mut fx),
+            Err(CoreError::StaleTask)
+        );
+        assert!(fx.is_empty());
+        assert_eq!((c.in_use, c.releasing(), c.released_early()), (1, 0, 0));
     }
 
     /// Livia 012: `Released` after the run finished and its rows were freed frees
