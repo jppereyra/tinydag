@@ -347,6 +347,75 @@ pub async fn drive(
     }
 }
 
+/// Which control protocol the executor asked for, from the operator's env.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// `TINYDAG_CONTROL_PROTOCOL` unset (or `1`): today's path, unchanged.
+    V1,
+    V2(V2Env),
+}
+
+/// What a v2 operator needs before it can say `Hello`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct V2Env {
+    pub endpoint: String,
+    pub run_id: [u8; 16],
+    pub attempt: u64,
+}
+
+/// Read the protocol choice. `get` is `std::env::var(..).ok()` in production.
+/// Any bad v2 value is an `Err` with a message for the operator to print
+/// before it exits non-zero. It never falls back to v1 (Livia 039.2).
+pub fn protocol_from_env(get: impl Fn(&str) -> Option<String>) -> Result<Protocol, String> {
+    match get("TINYDAG_CONTROL_PROTOCOL").as_deref() {
+        None | Some("1") => return Ok(Protocol::V1),
+        Some("2") => {}
+        Some(other) => {
+            return Err(format!(
+                "TINYDAG_CONTROL_PROTOCOL must be 1 or 2, got {other:?}"
+            ));
+        }
+    }
+    let need = |k: &str| {
+        get(k)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{k} is not set"))
+    };
+    let endpoint = need("TINYDAG_SESSION_ENDPOINT")?;
+    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+        || endpoint.parse::<tonic::transport::Uri>().is_err()
+    {
+        return Err(format!(
+            "TINYDAG_SESSION_ENDPOINT is not an http(s) URI: {endpoint:?}"
+        ));
+    }
+    let hex = need("TINYDAG_RUN_ID")?;
+    let run_id = parse_run_id(&hex)
+        .ok_or_else(|| format!("TINYDAG_RUN_ID must be 32 hex characters, got {hex:?}"))?;
+    let a = need("TINYDAG_ATTEMPT")?;
+    let attempt = a
+        .parse::<u64>()
+        .map_err(|_| format!("TINYDAG_ATTEMPT must be an unsigned integer, got {a:?}"))?;
+    Ok(Protocol::V2(V2Env {
+        endpoint,
+        run_id,
+        attempt,
+    }))
+}
+
+fn parse_run_id(hex: &str) -> Option<[u8; 16]> {
+    let b = hex.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, pair) in b.chunks(2).enumerate() {
+        let s = std::str::from_utf8(pair).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +556,87 @@ mod tests {
         assert_eq!(c(CancelReason::Unspecified), Reaction::Reconnect);
         for code in [EXIT_PROTOCOL, EXIT_SUPERSEDED, EXIT_GAVE_UP] {
             assert_ne!(code, 0);
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    const GOOD: [(&str, &str); 4] = [
+        ("TINYDAG_CONTROL_PROTOCOL", "2"),
+        ("TINYDAG_SESSION_ENDPOINT", "http://127.0.0.1:5000"),
+        ("TINYDAG_RUN_ID", "0707070707070707070707070707070a"),
+        ("TINYDAG_ATTEMPT", "3"),
+    ];
+
+    fn with(k: &str, v: Option<&str>) -> Vec<(&'static str, String)> {
+        GOOD.iter()
+            .filter(|(g, _)| *g != k)
+            .map(|(g, x)| (*g, x.to_string()))
+            .chain(v.map(|v| (GOOD.iter().find(|(g, _)| *g == k).unwrap().0, v.to_string())))
+            .collect()
+    }
+
+    fn parse(v: &[(&'static str, String)]) -> Result<Protocol, String> {
+        let pairs: Vec<(&str, &str)> = v.iter().map(|(k, x)| (*k, x.as_str())).collect();
+        protocol_from_env(env(&pairs))
+    }
+
+    /// Livia 039.3: with the variable unset, the operator stays on v1, even
+    /// if stray v2 variables are around.
+    #[test]
+    fn unset_protocol_is_v1() {
+        assert_eq!(protocol_from_env(env(&[])), Ok(Protocol::V1));
+        assert_eq!(
+            parse(&with("TINYDAG_CONTROL_PROTOCOL", None)),
+            Ok(Protocol::V1)
+        );
+        assert_eq!(
+            parse(&with("TINYDAG_CONTROL_PROTOCOL", Some("1"))),
+            Ok(Protocol::V1)
+        );
+    }
+
+    #[test]
+    fn a_good_v2_env_parses() {
+        let mut id = [7u8; 16];
+        id[15] = 0x0a;
+        assert_eq!(
+            protocol_from_env(env(&GOOD)),
+            Ok(Protocol::V2(V2Env {
+                endpoint: "http://127.0.0.1:5000".into(),
+                run_id: id,
+                attempt: 3,
+            }))
+        );
+    }
+
+    /// Livia 039.2: every bad v2 value is an error naming the variable, never
+    /// a panic, never a fallback to v1.
+    #[test]
+    fn bad_v2_env_is_an_error_naming_the_variable() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("TINYDAG_CONTROL_PROTOCOL", Some("3")),
+            ("TINYDAG_SESSION_ENDPOINT", None),
+            ("TINYDAG_SESSION_ENDPOINT", Some("")),
+            ("TINYDAG_SESSION_ENDPOINT", Some("not a uri")),
+            ("TINYDAG_SESSION_ENDPOINT", Some("127.0.0.1:5000")),
+            ("TINYDAG_RUN_ID", None),
+            ("TINYDAG_RUN_ID", Some("0707")),
+            ("TINYDAG_RUN_ID", Some("zz07070707070707070707070707070a")),
+            ("TINYDAG_RUN_ID", Some("ééé7070707070707070707070707070")),
+            ("TINYDAG_ATTEMPT", None),
+            ("TINYDAG_ATTEMPT", Some("-1")),
+            ("TINYDAG_ATTEMPT", Some("three")),
+        ];
+        for (k, v) in cases {
+            let err = parse(&with(k, *v)).expect_err(&format!("{k}={v:?}"));
+            assert!(err.contains(k), "{k}={v:?}: {err}");
         }
     }
 
