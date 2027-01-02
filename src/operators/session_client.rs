@@ -7,7 +7,7 @@
 //! - [`Reconnect`]: backoff under a *total* deadline of `orphan_timeout`,
 //!   measured from the first disconnect (036.2);
 //! - [`reaction`]: what the operator does with each `CancelReason` (006/028).
-// Wired into `run_operator` in the next commit of slice 2a.
+// Some helpers (caps, test hooks) are only used by tests.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
