@@ -508,7 +508,7 @@ impl Driver {
                     && let Some((old, old_reply)) = self.sessions.insert(ak, (conn, reply.clone()))
                     && old != conn
                 {
-                    let _ = old_reply.send(proto::SchedulerMsg {
+                    old_reply.send(proto::SchedulerMsg {
                         msg: Some(proto::scheduler_msg::Msg::Cancel(proto::Cancel {
                             reason: proto::CancelReason::Superseded as i32,
                             grace_ms: CANCEL_GRACE_MS,
@@ -516,7 +516,7 @@ impl Driver {
                     });
                 }
                 if let Some(cancel) = session::cancel_for(outcome) {
-                    let _ = reply.send(cancel);
+                    reply.send(cancel);
                 }
                 // A live attempt has an open connection again (Livia 025).
                 if let Some(ak) = found {
@@ -553,7 +553,7 @@ impl Driver {
                     // future resolves (Sibilla 008), not from the session.
                     self.feed_report(owner, held, input);
                 }
-                let _ = reply.send(session::ack(seq));
+                reply.send(session::ack(seq));
             }
             SessionMsg::Closed { key: k, conn } => {
                 // Only the attempt's current connection counts (Sibilla 019); after
