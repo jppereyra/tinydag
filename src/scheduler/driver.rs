@@ -109,7 +109,7 @@ pub enum SessionMsg {
     Hello {
         key: TaskKey,
         conn: u64,
-        reply: mpsc::UnboundedSender<proto::SchedulerMsg>,
+        reply: session::Reply,
     },
     /// A forwarded report. Always acked after the tick, applied or not: an ack
     /// only means "stop resending".
@@ -117,7 +117,7 @@ pub enum SessionMsg {
         key: TaskKey,
         seq: u32,
         report: SessionReport,
-        reply: mpsc::UnboundedSender<proto::SchedulerMsg>,
+        reply: session::Reply,
     },
     /// The connection ended (any way). Ignored unless it is the attempt's current one.
     Closed { key: TaskKey, conn: u64 },
@@ -205,13 +205,13 @@ impl DriverHandle {
         }
     }
 
-    /// A receiver for every event from now on. See [`super::events`]. After
-    /// the driver has stopped, the receiver is already closed.
     /// Hands one operator-connection message to the driver.
     pub fn session(&self, msg: SessionMsg) {
         let _ = self.tx.send(Command::Session(msg));
     }
 
+    /// A receiver for every event from now on. See [`super::events`]. After
+    /// the driver has stopped, the receiver is already closed.
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
         match self.events.upgrade() {
             Some(tx) => tx.subscribe(),
@@ -296,7 +296,7 @@ struct Driver {
     /// the attempt's terminal is taken (session or executor).
     by_task: HashMap<([u8; 16], String, u64), AttemptKey>,
     /// The current connection of each attempt: `(conn, reply)`.
-    sessions: HashMap<AttemptKey, (u64, mpsc::UnboundedSender<proto::SchedulerMsg>)>,
+    sessions: HashMap<AttemptKey, (u64, session::Reply)>,
     /// `(run_id, node index, node_id)` of every dispatched attempt, until it reports.
     attempts: HashMap<AttemptKey, ([u8; 16], u16, String)>,
     /// One entry per run with a dispatched task, removed at `RunFinished`.
@@ -768,6 +768,12 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+impl session::SessionSink for DriverHandle {
+    fn send(&self, msg: SessionMsg) {
+        self.session(msg);
+    }
+}
+
 /// A session terminal as the held data and the core input, like an executor result.
 fn session_terminal(
     task: Handle,
@@ -965,7 +971,7 @@ mod tests {
         let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
         let (h, _, _) = start(mock);
         let (key, done) = one_dispatched(&h).await;
-        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = session::Reply::channel(16);
         h.session(SessionMsg::Hello {
             key: key.clone(),
             conn: 1,
@@ -989,7 +995,7 @@ mod tests {
             key: key.clone(),
             conn: 1,
         });
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = session::Reply::channel(16);
         h.session(SessionMsg::Hello {
             key: key.clone(),
             conn: 2,
@@ -1021,7 +1027,7 @@ mod tests {
         let (h, _, _) = start(mock);
         h.input(Input::SetBudget { slots: 1 }).await.unwrap();
         let (key, done) = one_dispatched(&h).await;
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = session::Reply::channel(16);
         h.session(SessionMsg::Hello {
             key: key.clone(),
             conn: 1,
@@ -1078,8 +1084,8 @@ mod tests {
             idx: 0,
             generation: 0,
         };
-        let (tx1, _rx1) = mpsc::unbounded_channel();
-        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx1, _rx1) = session::Reply::channel(16);
+        let (tx2, _rx2) = session::Reply::channel(16);
         h.session(SessionMsg::Hello {
             key: key.clone(),
             conn: 1,
@@ -1132,8 +1138,8 @@ mod tests {
         let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
         let (h, _, _) = start(mock);
         let (key, _done) = one_dispatched(&h).await;
-        let (tx1, mut rx1) = mpsc::unbounded_channel();
-        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (tx1, mut rx1) = session::Reply::channel(16);
+        let (tx2, mut rx2) = session::Reply::channel(16);
         h.session(SessionMsg::Hello {
             key: key.clone(),
             conn: 1,
