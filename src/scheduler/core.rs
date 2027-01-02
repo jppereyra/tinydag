@@ -261,6 +261,10 @@ pub enum CoreError {
     UnknownRun,
 }
 
+/// How long a released (process gone) attempt may still deliver its terminal over
+/// an open session before it fails `EXITED_NO_REPORT` (Sibilla 016).
+pub const EXIT_GRACE_MS: i64 = 1_000;
+
 /// The scheduler's state. Everything mutable is in the region (`tables`), except this
 /// **cold state**, which Phase 7 must persist or rebuild on its own:
 /// - `plans`: the compiled `Plan` of each live DAG slot, by slot index (rebuilt from the
@@ -280,10 +284,6 @@ pub enum CoreError {
 /// - `last_now` / `clock_steps_back`: clock bookkeeping (not persisted).
 ///
 /// Anything not listed here must live in the region.
-/// How long a released (process gone) attempt may still deliver its terminal over
-/// an open session before it fails `EXITED_NO_REPORT` (Sibilla 016).
-pub const EXIT_GRACE_MS: i64 = 1_000;
-
 pub struct Core {
     tables: Tables,
     plans: Vec<Option<Arc<Plan>>>,
