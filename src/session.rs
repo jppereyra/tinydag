@@ -780,6 +780,99 @@ mod tests {
         until(&sink, "closed", 1).await;
     }
 
+    /// Sibilla 030.2, the real-tonic half of supersession: a second connection
+    /// replaces the first (which gets Cancel{SUPERSEDED}); the old connection's
+    /// guard then fires `Closed{old conn}`, and the new session stays bound: a gone
+    /// process still waits out its grace, and the new connection's Succeeded wins.
+    #[tokio::test]
+    async fn a_superseded_connection_s_close_leaves_the_new_one_bound() {
+        use crate::dag::{DagDef, Node};
+        use crate::scheduler::clock::TestClock;
+        use crate::scheduler::core::{Core, Input, RunOutcome};
+        use crate::scheduler::driver;
+        use crate::scheduler::events::Event;
+        use crate::scheduler::tables::{Caps, Handle};
+        use crate::testing::{MockBehavior, MockExecutor};
+
+        let core = Core::new(Caps {
+            pipe: 8,
+            dag: 8,
+            run: 8,
+            task: 64,
+        })
+        .unwrap();
+        let mock = Arc::new(MockExecutor::new().with("a", MockBehavior::HangUntilCancelled));
+        let h = driver::spawn(core, mock, Arc::new(TestClock::new(1_000)));
+        let mut d = DagDef::new("one");
+        d.nodes = vec![Node {
+            id: "a".into(),
+            task_ref: crate::operators::TaskRef::stub(),
+            retry: Default::default(),
+            timeout_secs: None,
+            inputs: vec![],
+            outputs: vec![],
+        }];
+        d.version_hash = d.compute_version_hash();
+        let mut ev = h.subscribe();
+        h.input(Input::Register(Arc::new(d))).await.unwrap();
+        let done = h.trigger("one", RUN).await.unwrap();
+        let attempt = loop {
+            if let Event::TaskDispatched { attempt, .. } = ev.recv().await.unwrap() {
+                break attempt;
+            }
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let svc = Service::new(Arc::new(h.clone())).into_server();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let url = format!("http://{addr}");
+        let mut hello_n = hello(1);
+        if let Some(Msg::Hello(x)) = &mut hello_n.msg {
+            x.attempt = attempt;
+        }
+        let (tx1, mut replies1) = open(&url).await;
+        tx1.send(hello_n.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await; // bound before the second
+        let (tx2, mut replies2) = open(&url).await;
+        tx2.send(hello_n).await.unwrap();
+        let old = replies1.message().await.unwrap().expect("a Cancel");
+        assert_eq!(reason_of(&old), Some(CancelReason::Superseded));
+        drop(tx1); // the old connection ends: its guard sends Closed{old conn}
+        drop(replies1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The process is gone (a fresh core's first task is row 0). If the old
+        // Closed had counted, the attempt would fail at once; it must wait instead.
+        h.input(Input::Released {
+            task: Handle {
+                idx: 0,
+                generation: 0,
+            },
+            attempt,
+        })
+        .await
+        .unwrap();
+        let mut done = Box::pin(done);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut done)
+                .await
+                .is_err(),
+            "the new session is still bound: grace, not a verdict"
+        );
+        tx2.send(succeeded(2)).await.unwrap();
+        assert_eq!(replies2.message().await.unwrap(), Some(ack(2)));
+        let r = tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("finished")
+            .expect("waiter kept");
+        assert_eq!(r.outcome, RunOutcome::Succeeded);
+    }
+
     #[test]
     fn handshake_errors_close_the_stream() {
         let mut c = Connection::new(0);
