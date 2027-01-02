@@ -491,7 +491,7 @@ mod tests {
     }
 
     mod over_tonic {
-        use super::super::*;
+        use super::*;
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
