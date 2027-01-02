@@ -82,6 +82,12 @@ pub enum Input {
         task: Handle,
         attempt: u64,
     },
+    /// A new connection bound the attempt (Livia 025): an earlier `SessionClosed`
+    /// no longer holds, so a gone process waits out the grace again.
+    SessionOpened {
+        task: Handle,
+        attempt: u64,
+    },
     /// Nothing but time passing: fires due timers (every input does that first).
     Tick,
 }
@@ -404,6 +410,11 @@ impl Core {
                     self.stray_releases += 1;
                     Ok(())
                 }
+            }
+            Input::SessionOpened { task, attempt } => {
+                self.session_closed
+                    .remove(&(task.idx, task.generation, attempt));
+                Ok(())
             }
             Input::SessionClosed { task, attempt } => {
                 let k = (task.idx, task.generation, attempt);
@@ -1209,6 +1220,20 @@ impl Core {
             .expect("a run's pipeline is live");
         self.release_dag(r.dag);
         self.tables.free(Table::Run, run).expect("current");
+        // Livia 025: an attempt whose terminal never came (e.g. freed while
+        // Cancelling) must not leave entries behind. Its rows are stale now.
+        let tables = &self.tables;
+        let live = |k: &(u32, u32, u64)| {
+            tables.is_current(
+                Table::Task,
+                Handle {
+                    idx: k.0,
+                    generation: k.1,
+                },
+            )
+        };
+        self.session_closed.retain(live);
+        self.released_early.retain(live);
         self.runs.remove(&r.run_id);
         self.outputs.remove_run(r.run_id);
         effects.push(Effect::RunFinished {
@@ -1899,6 +1924,33 @@ mod tests {
         assert!(step_all(&mut c, Input::Tick, 11 + EXIT_GRACE_MS).is_empty());
     }
 
+    /// Livia 025: close, then a reconnect, then the process exits before its
+    /// Succeeded arrives: the new connection reopens the grace, so the verdict is
+    /// Succeeded, no retry, slot freed once.
+    #[test]
+    fn a_reconnect_reopens_the_grace_after_a_close() {
+        let mut c = retry_core(2, 0, None);
+        let d = dispatched(&step(&mut c, trig("r", 1), 10))[0];
+        step(&mut c, session_closed(d.1, d.2), 11);
+        step(
+            &mut c,
+            Input::SessionOpened {
+                task: d.1,
+                attempt: d.2,
+            },
+            12,
+        );
+        let fx = step_all(&mut c, released(d.1, d.2), 13);
+        assert!(
+            finished(&fx).is_empty() && dispatched(&fx).is_empty(),
+            "grace, not a verdict"
+        );
+        let fx = step_all(&mut c, ok(d.1, d.2, 0), 14);
+        assert_eq!(finished(&fx), [([1; 16], RunOutcome::Succeeded)]);
+        assert!(dispatched(&fx).is_empty(), "no retry");
+        assert_eq!((c.in_use, c.releasing(), c.released_early()), (0, 0, 0));
+    }
+
     /// Livia 017.3 test 6: a terminal after the grace expired (the retry already
     /// dispatched on the same row) is StaleTask and changes nothing.
     #[test]
@@ -2366,6 +2418,17 @@ mod tests {
         // Retry (Livia 012): attempt 1 still holds its slot while attempt 2 runs
         // on the same row; each is freed by its own Released.
         settle(&mut c, 1, 1500);
+        // Sibilla 025: the old attempt's Released never touches the new attempt.
+        let row = *c.tables().task(d.1).unwrap();
+        assert_eq!(
+            (row.state, row.attempt),
+            (TaskState::DISPATCHED, again[0].2)
+        );
+        assert_eq!(
+            c.released_early(),
+            0,
+            "the new attempt's grace state untouched"
+        );
         assert_eq!(c.tables().task(d.1).unwrap().error, error_code::TIMED_OUT);
         assert!(
             c.output([1; 16], 0).is_none(),

@@ -518,6 +518,16 @@ impl Driver {
                 if let Some(cancel) = session::cancel_for(outcome) {
                     let _ = reply.send(cancel);
                 }
+                // A live attempt has an open connection again (Livia 025).
+                if let Some(ak) = found {
+                    let _ = self.feed(Input::SessionOpened {
+                        task: Handle {
+                            idx: ak.0,
+                            generation: ak.1,
+                        },
+                        attempt: ak.2,
+                    });
+                }
             }
             SessionMsg::Report {
                 key: k,
