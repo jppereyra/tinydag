@@ -25,6 +25,7 @@ pub(crate) fn script_digest(path: &Path) -> Option<[u8; 32]> {
 pub mod bash;
 pub mod python;
 mod runtime;
+mod session_client;
 
 /// Interface every operator type must satisfy.
 pub trait Operator {
