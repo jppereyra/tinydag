@@ -78,37 +78,21 @@ pub enum CloseReason {
 }
 
 /// Transport state of one operator connection.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Connection {
-    opened_ms: i64,
     key: Option<TaskKey>,
     /// Highest seq seen; anything at or below it is a resend.
     last_seq: Option<u32>,
 }
 
 impl Connection {
-    pub fn new(now_ms: i64) -> Self {
-        Connection {
-            opened_ms: now_ms,
-            key: None,
-            last_seq: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// The attempt this connection is bound to, once it has said `Hello`.
     pub fn key(&self) -> Option<&TaskKey> {
         self.key.as_ref()
-    }
-
-    /// When the connection must have said `Hello` by.
-    pub fn hello_deadline_ms(&self) -> i64 {
-        self.opened_ms + HELLO_TIMEOUT_MS
-    }
-
-    /// `Some(HelloTimeout)` once the deadline has passed without a `Hello`.
-    pub fn check_deadline(&self, now_ms: i64) -> Option<CloseReason> {
-        (self.key.is_none() && now_ms >= self.hello_deadline_ms())
-            .then_some(CloseReason::HelloTimeout)
     }
 
     pub fn on_message(&mut self, m: OperatorMsg) -> Step {
@@ -275,6 +259,12 @@ fn cancel_msg(reason: CancelReason) -> SchedulerMsg {
     }
 }
 
+/// A `Cancel{SUPERSEDED}`: after sending it the server ends the stream.
+fn is_superseded(m: &SchedulerMsg) -> bool {
+    matches!(&m.msg, Some(scheduler_msg::Msg::Cancel(c))
+        if c.reason == CancelReason::Superseded as i32)
+}
+
 /// The `Cancel` reason sent before closing, which tells the operator whether to
 /// exit (can't be fixed by retrying) or reconnect.
 pub fn close_reason(r: CloseReason) -> CancelReason {
@@ -336,7 +326,7 @@ async fn run_connection(
     };
     let (reply, mut replies) = Reply::channel(OUTBOUND_CAP);
     let overflow = Arc::clone(&reply.overflow);
-    let mut c = Connection::new(0);
+    let mut c = Connection::new();
     let deadline = tokio::time::sleep(hello_timeout);
     tokio::pin!(deadline);
     let close = |out: &Outbound, r: CancelReason| {
@@ -351,8 +341,12 @@ async fn run_connection(
                 return;
             }
             Some(m) = replies.recv() => {
+                let superseded = is_superseded(&m);
                 if out.try_send(Ok(m)).is_err() {
                     return; // the client stopped reading, or is gone
+                }
+                if superseded {
+                    return; // a newer connection owns the task; end this one
                 }
             }
             () = &mut deadline, if c.key().is_none() => {
@@ -473,7 +467,7 @@ mod tests {
     #[test]
     fn a_resent_seq_is_dropped_not_applied_twice() {
         let mut core = FakeCore::default();
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         assert_eq!(core.feed(&mut c, hello(1)), Step::Bind(key()));
         assert!(matches!(
             core.feed(&mut c, started(2)),
@@ -500,28 +494,16 @@ mod tests {
     #[test]
     fn a_new_connection_starts_over() {
         let mut core = FakeCore::default();
-        let mut first = Connection::new(0);
+        let mut first = Connection::new();
         core.feed(&mut first, hello(1));
         core.feed(&mut first, succeeded(2));
-        let mut second = Connection::new(10);
+        let mut second = Connection::new();
         assert_eq!(core.feed(&mut second, hello(1)), Step::Bind(key()));
         // The transport forwards it; deduplicating the terminal is the core's job.
         assert!(matches!(
             core.feed(&mut second, succeeded(2)),
             Step::Forward { seq: 2, .. }
         ));
-    }
-
-    /// Slice 1 test 5: no Hello within 5 s closes the connection.
-    #[test]
-    fn hello_timeout() {
-        let c = Connection::new(1_000);
-        assert_eq!(c.hello_deadline_ms(), 6_000);
-        assert_eq!(c.check_deadline(5_999), None);
-        assert_eq!(c.check_deadline(6_000), Some(CloseReason::HelloTimeout));
-        let mut bound = Connection::new(1_000);
-        bound.on_message(hello(1));
-        assert_eq!(bound.check_deadline(1_000_000), None);
     }
 
     /// Slice 1 test 6: a Hello for an unknown run gets Cancel{UNKNOWN_TASK};
@@ -567,14 +549,14 @@ mod tests {
     /// instead of forwarding past messages never delivered.
     #[test]
     fn a_seq_gap_closes_the_stream() {
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         c.on_message(hello(1));
         assert!(matches!(c.on_message(started(2)), Step::Forward { .. }));
         assert_eq!(c.on_message(succeeded(5)), Step::Close(CloseReason::SeqGap));
 
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         assert_eq!(c.on_message(hello(2)), Step::Close(CloseReason::SeqGap));
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         assert_eq!(c.on_message(hello(0)), Step::Close(CloseReason::SeqGap));
     }
 
@@ -842,6 +824,12 @@ mod tests {
         tx2.send(hello_n).await.unwrap();
         let old = replies1.message().await.unwrap().expect("a Cancel");
         assert_eq!(reason_of(&old), Some(CancelReason::Superseded));
+        // Livia 033.1: the server ends the old stream itself, no client hang-up.
+        let end = tokio::time::timeout(Duration::from_secs(2), replies1.message()).await;
+        assert!(
+            matches!(end, Ok(Ok(None))),
+            "old stream still open: {end:?}"
+        );
         drop(tx1); // the old connection ends: its guard sends Closed{old conn}
         drop(replies1);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -875,31 +863,31 @@ mod tests {
 
     #[test]
     fn handshake_errors_close_the_stream() {
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         assert_eq!(c.on_message(started(1)), Step::Close(CloseReason::NoHello));
 
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         let mut h = hello(1);
         if let Some(Msg::Hello(x)) = &mut h.msg {
             x.protocol = 1;
         }
         assert_eq!(c.on_message(h), Step::Close(CloseReason::ProtocolMismatch));
 
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         let mut h = hello(1);
         if let Some(Msg::Hello(x)) = &mut h.msg {
             x.run_id = vec![1, 2, 3];
         }
         assert_eq!(c.on_message(h), Step::Close(CloseReason::BadRunId));
 
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         c.on_message(hello(1));
         assert_eq!(
             c.on_message(hello(2)),
             Step::Close(CloseReason::DuplicateHello)
         );
 
-        let mut c = Connection::new(0);
+        let mut c = Connection::new();
         let empty = OperatorMsg { seq: 1, msg: None };
         assert_eq!(c.on_message(empty), Step::Close(CloseReason::Empty));
     }

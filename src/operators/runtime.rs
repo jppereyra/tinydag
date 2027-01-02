@@ -5,7 +5,7 @@
 
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +36,14 @@ pub struct OperatorFailure {
 /// SIGTERM handler to kill the whole process group.
 pub static CHILD_PGID: AtomicI32 = AtomicI32::new(0);
 
+/// Set once this operator has terminated its own group (v2 cancel or exit):
+/// the echo of that SIGTERM must not end the operator before it reports.
+static SELF_SPARED: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn handle_sigterm(_: libc::c_int) {
+    if SELF_SPARED.load(Ordering::SeqCst) {
+        return;
+    }
     let pgid = CHILD_PGID.load(Ordering::SeqCst);
     if pgid > 0 {
         // SAFETY: async-signal-safe; pgid is a process group we own.
@@ -299,7 +306,20 @@ where
         }
     };
 
-    // 6. Connect and report started.
+    // 6. v1 (default, unchanged) or v2, from the env; a bad v2 env is an exit.
+    match super::session_client::protocol_from_env(|k| std::env::var(k).ok()) {
+        Ok(super::session_client::Protocol::V1) => {}
+        Ok(super::session_client::Protocol::V2(env)) => {
+            run_v2(operator_name, env, node_id, &payload, &work_dir, f)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            eprintln!("{operator_name}: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    // 7. Connect and report started.
     let mut session = GrpcSession::connect_and_start(endpoint, run_id, node_id.clone())
         .unwrap_or_else(|e| {
             let _ = std::fs::remove_dir_all(&work_dir);
@@ -307,13 +327,13 @@ where
             std::process::exit(1);
         });
 
-    // 7. Call operator closure.
+    // 8. Call operator closure.
     let result = f(&payload, &work_dir);
 
-    // 8. Clean up work dir (best-effort).
+    // 9. Clean up work dir (best-effort).
     let _ = std::fs::remove_dir_all(&work_dir);
 
-    // 9. Stop heartbeat and report result.
+    // 10. Stop heartbeat and report result.
     session.stop_heartbeat();
     match result {
         Ok(json) => {
@@ -328,5 +348,161 @@ where
             session.report_failed(error_type, message, exit_code);
             std::process::exit(0);
         }
+    }
+}
+
+/// SIGTERM this operator's process group (its task's processes), sparing the
+/// operator itself. Only when the operator leads its group, as the executor
+/// starts it; run any other way, there's no group of ours to signal.
+fn term_own_group() {
+    // SAFETY: plain syscalls; the group is the one the executor made for us.
+    unsafe {
+        if libc::getpgrp() != libc::getpid() {
+            return;
+        }
+        SELF_SPARED.store(true, Ordering::SeqCst);
+        libc::killpg(libc::getpgrp(), libc::SIGTERM);
+    }
+}
+
+/// Default total reconnect budget for a v2 operator.
+const V2_ORPHAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The v2 path of [`run_operator`]. One watcher thread owns every way out:
+/// - the terminal is acked (`End::Done`): exit 0;
+/// - `End::Exit{code}` (superseded, protocol, gave up): SIGTERM the task's
+///   group and exit with `code` without reporting (036.3); the executor
+///   clears whatever is left of the group after the operator exits;
+/// - `Cancel{REQUESTED}`: SIGTERM the task's group; report
+///   `Failed{CANCELLED}` when the task ends or `grace_ms` passes, whichever
+///   comes first.
+///
+/// The terminal goes out once: whoever reports takes the only sender.
+fn run_v2<F>(
+    operator_name: &'static str,
+    env: super::session_client::V2Env,
+    node_id: String,
+    payload: &serde_json::Value,
+    work_dir: &Path,
+    f: F,
+) -> !
+where
+    F: FnOnce(&serde_json::Value, &Path) -> Result<String, OperatorFailure>,
+{
+    use super::session_client::{EXIT_GAVE_UP, End, drive};
+    use crate::session::proto as v2;
+    use std::sync::Mutex;
+
+    fn die(op: &str, work_dir: &Path, msg: String) -> ! {
+        let _ = std::fs::remove_dir_all(work_dir);
+        eprintln!("{op}: {msg}");
+        std::process::exit(1);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            die(
+                operator_name,
+                work_dir,
+                format!("failed to start runtime: {e}"),
+            )
+        });
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel();
+    let hello = v2::Hello {
+        protocol: 2,
+        run_id: env.run_id.to_vec(),
+        node_id,
+        attempt: env.attempt,
+    };
+    let mut driving = rt.spawn(drive(env.endpoint, hello, rx, ctx, V2_ORPHAN_TIMEOUT));
+    if tx
+        .blocking_send(v2::operator_msg::Msg::Started(v2::Started {}))
+        .is_err()
+    {
+        die(
+            operator_name,
+            work_dir,
+            "session ended before Started".into(),
+        );
+    }
+    let terminal: Arc<Terminal> = Arc::new(Mutex::new(Some(tx)));
+    type Terminal = Mutex<Option<tokio::sync::mpsc::Sender<v2::operator_msg::Msg>>>;
+    fn report(t: &Terminal, m: v2::operator_msg::Msg) {
+        let sender = t.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(tx) = sender {
+            let _ = tx.blocking_send(m);
+        }
+    }
+    fn cancelled(why: &str) -> v2::operator_msg::Msg {
+        v2::operator_msg::Msg::Failed(v2::Failed {
+            error_type: v2::FailedErrorType::Cancelled as i32,
+            message: why.to_string(),
+            exit_code: 0,
+        })
+    }
+    let cancel_requested = Arc::new(AtomicBool::new(false));
+
+    let (t2, c2, wd) = (
+        Arc::clone(&terminal),
+        Arc::clone(&cancel_requested),
+        work_dir.to_path_buf(),
+    );
+    std::thread::spawn(move || {
+        rt.block_on(async move {
+            loop {
+                tokio::select! {
+                    Some(grace_ms) = crx.recv() => {
+                        c2.store(true, Ordering::SeqCst);
+                        term_own_group();
+                        let t3 = Arc::clone(&t2);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(grace_ms.into())).await;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                report(&t3, cancelled("cancelled; grace passed"))
+                            })
+                            .await;
+                        });
+                    }
+                    end = &mut driving => {
+                        let _ = std::fs::remove_dir_all(&wd);
+                        match end {
+                            Ok(End::Done) => std::process::exit(0),
+                            Ok(End::Exit { code, why }) => {
+                                eprintln!("{operator_name}: {why}");
+                                term_own_group();
+                                std::process::exit(code);
+                            }
+                            Err(_) => std::process::exit(EXIT_GAVE_UP),
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let result = f(payload, work_dir);
+    let msg = if cancel_requested.load(Ordering::SeqCst) {
+        cancelled("cancelled")
+    } else {
+        match result {
+            Ok(outputs_json) => v2::operator_msg::Msg::Succeeded(v2::Succeeded { outputs_json }),
+            Err(OperatorFailure {
+                error_type,
+                message,
+                exit_code,
+            }) => v2::operator_msg::Msg::Failed(v2::Failed {
+                error_type: error_type as i32,
+                message,
+                exit_code,
+            }),
+        }
+    };
+    report(&terminal, msg);
+    // The watcher exits the process once the terminal is acked, or gives up.
+    loop {
+        std::thread::park();
     }
 }
