@@ -1740,7 +1740,13 @@ mod tests {
             assert_eq!(c.in_use, 1);
             let mut verdict = None;
             for (i, (f, in_use)) in steps.iter().enumerate() {
-                let fx = step_all(&mut c, f(d.1, d.2), 11 + i as i64);
+                let mut fx = Vec::new();
+                // A duplicate terminal after the run finished is StaleTask: fine.
+                let res = c.handle(f(d.1, d.2), 11 + i as i64, &mut fx);
+                assert!(
+                    matches!(res, Ok(()) | Err(CoreError::StaleTask)),
+                    "{name}: {res:?}"
+                );
                 verdict = verdict.or(finished(&fx).first().map(|x| x.1));
                 assert_eq!(c.in_use, *in_use, "{name}: step {i}");
             }
