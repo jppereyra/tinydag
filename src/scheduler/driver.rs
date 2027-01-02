@@ -518,6 +518,16 @@ impl Driver {
                 if let Some(cancel) = session::cancel_for(outcome) {
                     let _ = reply.send(cancel);
                 }
+                // A live attempt has an open connection again (Livia 025).
+                if let Some(ak) = found {
+                    let _ = self.feed(Input::SessionOpened {
+                        task: Handle {
+                            idx: ak.0,
+                            generation: ak.1,
+                        },
+                        attempt: ak.2,
+                    });
+                }
             }
             SessionMsg::Report {
                 key: k,
@@ -530,6 +540,9 @@ impl Driver {
                 {
                     self.by_task
                         .remove(&(k.run_id, k.node_id.clone(), k.attempt));
+                    // Livia 021: the session entry goes with the terminal, not
+                    // with the v1 future (which v2 won't have).
+                    self.sessions.remove(&ak);
                     let owner = self.attempts.remove(&ak);
                     let task = Handle {
                         idx: ak.0,
@@ -543,12 +556,44 @@ impl Driver {
                 let _ = reply.send(session::ack(seq));
             }
             SessionMsg::Closed { key: k, conn } => {
+                // Only the attempt's current connection counts (Sibilla 019); after
+                // its terminal the attempt has no route and there's nothing to do.
                 if let Some(ak) = self.route(&k)
                     && self.sessions.get(&ak).is_some_and(|(c, _)| *c == conn)
                 {
                     self.sessions.remove(&ak);
+                    let task = Handle {
+                        idx: ak.0,
+                        generation: ak.1,
+                    };
+                    let _ = self.feed(Input::SessionClosed {
+                        task,
+                        attempt: ak.2,
+                    });
                 }
             }
+        }
+    }
+
+    /// Records `OperatorExited` as the run's first failure for an attempt the core
+    /// failed with `EXITED_NO_REPORT` on its own.
+    fn exited_without_report(&mut self, run_id: [u8; 16], node: u16, attempt: u64) {
+        let node_id = self
+            .attempts
+            .iter()
+            .find(|(k, (r, n, _))| *r == run_id && *n == node && k.2 == attempt)
+            .map(|(_, (_, _, id))| id.clone());
+        if let Some(node_id) = node_id
+            && let Some(partial) = self.results.get_mut(&run_id)
+            && partial.first_failure.is_none()
+        {
+            partial.first_failure = Some(TaskFailure {
+                cause: FailureCause::Executor(ExecutorError::OperatorExited {
+                    node_id: node_id.clone(),
+                    status: "exited without reporting a result".into(),
+                }),
+                node_id,
+            });
         }
     }
 
@@ -613,8 +658,18 @@ impl Driver {
                     partial.succeeded.push(node_id);
                 }
             }
-            Effect::TaskFailed { run_id, error, .. } => {
+            Effect::TaskFailed {
+                run_id,
+                node,
+                attempt,
+                error,
+            } => {
                 let Some((r, node_id, result)) = self.reported.take() else {
+                    if error == error_code::EXITED_NO_REPORT {
+                        // The core concluded it (grace expired or session closed):
+                        // no report carries data. Rare, so a scan is fine.
+                        self.exited_without_report(run_id, node, attempt);
+                    }
                     return; // an unbuildable payload: recorded at dispatch
                 };
                 let cause = match result {
@@ -1007,6 +1062,66 @@ mod tests {
             h.stats().late_reports.load(Ordering::Relaxed),
             1,
             "the future's result"
+        );
+    }
+
+    /// #48 (Livia 017.1, Sibilla 019): a gone process plus the *current* session's
+    /// close fails the attempt at once with `OperatorExited`; a close from a
+    /// superseded connection doesn't short-cut the grace.
+    #[tokio::test]
+    async fn the_current_sessions_close_concludes_a_gone_process() {
+        let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
+        let (h, _, _) = start(mock);
+        let (key, done) = one_dispatched(&h).await;
+        // A fresh core's first run gets the first task block: node 0 is row 0.
+        let task = Handle {
+            idx: 0,
+            generation: 0,
+        };
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 1,
+            reply: tx1,
+        });
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 2,
+            reply: tx2,
+        });
+        h.session(SessionMsg::Closed {
+            key: key.clone(),
+            conn: 1,
+        }); // superseded
+        h.input(Input::Released {
+            task,
+            attempt: key.attempt,
+        })
+        .await
+        .unwrap();
+        let mut done = Box::pin(done);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut done)
+                .await
+                .is_err(),
+            "the grace still runs: the open session may yet deliver"
+        );
+        h.session(SessionMsg::Closed { key, conn: 2 });
+        let r = tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("concluded at once")
+            .expect("waiter kept");
+        assert_eq!(r.outcome, RunOutcome::Failed);
+        let f = r.first_failure.expect("a cause");
+        assert_eq!(f.node_id, "a");
+        assert!(
+            matches!(
+                f.cause,
+                FailureCause::Executor(ExecutorError::OperatorExited { .. })
+            ),
+            "{:?}",
+            f.cause
         );
     }
 

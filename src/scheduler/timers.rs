@@ -29,6 +29,9 @@ pub enum TimerKind {
     Retry,
     /// A dispatched attempt runs out of time (`TaskRow.deadline_ms`).
     Deadline,
+    /// The attempt's process is gone but no terminal came yet: after this grace it
+    /// fails `EXITED_NO_REPORT` (valid while the attempt is in `released_early`).
+    ExitGrace,
 }
 
 /// One scheduled wake-up for row `idx` (generation `generation`) at `due_ms`.
