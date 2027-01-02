@@ -1055,6 +1055,66 @@ mod tests {
         );
     }
 
+    /// #48 (Livia 017.1, Sibilla 019): a gone process plus the *current* session's
+    /// close fails the attempt at once with `OperatorExited`; a close from a
+    /// superseded connection doesn't short-cut the grace.
+    #[tokio::test]
+    async fn the_current_sessions_close_concludes_a_gone_process() {
+        let mock = MockExecutor::new().with("a", MockBehavior::HangUntilCancelled);
+        let (h, _, _) = start(mock);
+        let (key, done) = one_dispatched(&h).await;
+        // A fresh core's first run gets the first task block: node 0 is row 0.
+        let task = Handle {
+            idx: 0,
+            generation: 0,
+        };
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 1,
+            reply: tx1,
+        });
+        h.session(SessionMsg::Hello {
+            key: key.clone(),
+            conn: 2,
+            reply: tx2,
+        });
+        h.session(SessionMsg::Closed {
+            key: key.clone(),
+            conn: 1,
+        }); // superseded
+        h.input(Input::Released {
+            task,
+            attempt: key.attempt,
+        })
+        .await
+        .unwrap();
+        let mut done = Box::pin(done);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut done)
+                .await
+                .is_err(),
+            "the grace still runs: the open session may yet deliver"
+        );
+        h.session(SessionMsg::Closed { key, conn: 2 });
+        let r = tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("concluded at once")
+            .expect("waiter kept");
+        assert_eq!(r.outcome, RunOutcome::Failed);
+        let f = r.first_failure.expect("a cause");
+        assert_eq!(f.node_id, "a");
+        assert!(
+            matches!(
+                f.cause,
+                FailureCause::Executor(ExecutorError::OperatorExited { .. })
+            ),
+            "{:?}",
+            f.cause
+        );
+    }
+
     /// Slice 1b test #4: a second connection with the same Hello replaces the
     /// first; the old stream gets Cancel{SUPERSEDED}, the new one nothing.
     #[tokio::test]
