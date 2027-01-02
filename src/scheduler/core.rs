@@ -900,11 +900,24 @@ impl Core {
                 .tables
                 .task_handle(run, i as u16)
                 .expect("running run has its block");
+            let gone = {
+                let row = self.tables.task(t).expect("live");
+                self.released_early
+                    .contains(&(t.idx, t.generation, row.attempt))
+            };
             let row = self.tables.task_mut(t).expect("live");
             match row.state {
                 TaskState::PENDING | TaskState::READY | TaskState::RETRY_WAIT => {
                     row.state = TaskState::SKIPPED;
                     skipped += 1;
+                }
+                // Its process is already gone (Livia 017.3 test 7): no terminal will
+                // come, so it is Cancelled now, like `task_cancelled`; the grace
+                // timer finds no entry and does nothing.
+                TaskState::DISPATCHED | TaskState::RUNNING | TaskState::TIMING_OUT if gone => {
+                    row.state = TaskState::CANCELLED;
+                    skipped += 1;
+                    self.hold_slot(t); // removes the entry, holds nothing
                 }
                 TaskState::DISPATCHED | TaskState::RUNNING => {
                     row.state = TaskState::CANCELLING;
@@ -1869,6 +1882,21 @@ mod tests {
             );
             assert_eq!((c.in_use, c.released_early(), c.releasing()), (0, 0, 0));
         }
+    }
+
+    /// Livia 017.3 test 7: cancelling a run while an attempt waits out its grace
+    /// concludes it Cancelled at once and clears the entry; the timer is a no-op.
+    #[test]
+    fn cancel_during_the_grace_concludes_at_once() {
+        let mut c = Core::new(caps(8)).unwrap();
+        step(&mut c, Input::Register(dag_n("one", 1)), 1);
+        let d = dispatched(&step(&mut c, trig("one", 9), 10))[0];
+        step(&mut c, released(d.1, d.2), 11);
+        let fx = step_all(&mut c, cancel(9), 12);
+        assert_eq!(finished(&fx), [([9; 16], RunOutcome::Cancelled)]);
+        assert!(cancels(&fx).is_empty(), "nothing left to signal");
+        assert_eq!((c.in_use, c.released_early(), c.releasing()), (0, 0, 0));
+        assert!(step_all(&mut c, Input::Tick, 11 + EXIT_GRACE_MS).is_empty());
     }
 
     /// Livia 017.3 test 6: a terminal after the grace expired (the retry already
