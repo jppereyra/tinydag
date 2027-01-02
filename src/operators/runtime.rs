@@ -428,14 +428,14 @@ where
             "session ended before Started".into(),
         );
     }
-    let terminal: Arc<Mutex<Option<tokio::sync::mpsc::Sender<v2::operator_msg::Msg>>>> =
-        Arc::new(Mutex::new(Some(tx)));
-    let report = |t: &Mutex<Option<_>>, m: v2::operator_msg::Msg| {
+    let terminal: Arc<Terminal> = Arc::new(Mutex::new(Some(tx)));
+    type Terminal = Mutex<Option<tokio::sync::mpsc::Sender<v2::operator_msg::Msg>>>;
+    fn report(t: &Terminal, m: v2::operator_msg::Msg) {
         let sender = t.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = sender {
             let _ = tx.blocking_send(m);
         }
-    };
+    }
     fn cancelled(why: &str) -> v2::operator_msg::Msg {
         v2::operator_msg::Msg::Failed(v2::Failed {
             error_type: v2::FailedErrorType::Cancelled as i32,
