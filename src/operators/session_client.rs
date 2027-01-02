@@ -234,6 +234,119 @@ pub fn reaction(c: &proto::Cancel) -> Reaction {
     }
 }
 
+/// How [`drive`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    /// The report channel closed and every report was acked.
+    Done,
+    /// Stop with this exit code (kill the task's group first, don't report).
+    Exit { code: i32, why: String },
+}
+
+/// Frames queued per connection. Must exceed the resend cap plus `Hello`, so
+/// a reconnect's resend burst always fits.
+const OUT_CAP: usize = RESEND_CAP_MSGS + 16;
+
+type Client = proto::operator_control_client::OperatorControlClient<tonic::transport::Channel>;
+
+/// Open a stream, queue `Hello` and the resend burst.
+async fn open(
+    endpoint: &str,
+    outbox: &mut Outbox,
+    hello: &proto::Hello,
+) -> Option<(
+    tokio::sync::mpsc::Sender<OperatorMsg>,
+    tonic::Streaming<proto::SchedulerMsg>,
+)> {
+    let mut client = Client::connect(endpoint.to_string()).await.ok()?;
+    let (tx, rx) = tokio::sync::mpsc::channel(OUT_CAP);
+    for m in outbox.connect(hello.clone()) {
+        tx.try_send(m).ok()?;
+    }
+    let stream = client
+        .session(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .ok()?
+        .into_inner();
+    Some((tx, stream))
+}
+
+/// The operator's v2 session: owns the stream across reconnects.
+///
+/// Reports come in on `reports`; closing it means "no more". A
+/// `Cancel{REQUESTED}` goes out on `cancels` as its grace (the caller stops
+/// the task and reports `Failed{CANCELLED}`); every other reason is handled
+/// here per [`reaction`].
+pub async fn drive(
+    endpoint: String,
+    hello: proto::Hello,
+    mut reports: tokio::sync::mpsc::Receiver<Msg>,
+    cancels: tokio::sync::mpsc::UnboundedSender<u32>,
+    orphan_timeout: std::time::Duration,
+) -> End {
+    let t0 = std::time::Instant::now();
+    let now = || t0.elapsed().as_millis() as i64;
+    let mut outbox = Outbox::new();
+    let mut rc = Reconnect::new(orphan_timeout.as_millis() as i64);
+    let mut input_done = false;
+    let gave_up = |why: &str| End::Exit {
+        code: EXIT_GAVE_UP,
+        why: why.to_string(),
+    };
+    loop {
+        if let Some((tx, mut stream)) = open(&endpoint, &mut outbox, &hello).await {
+            rc.connected();
+            loop {
+                tokio::select! {
+                    r = reports.recv(), if !input_done => match r {
+                        None => {
+                            input_done = true;
+                            if outbox.is_drained() {
+                                return End::Done;
+                            }
+                        }
+                        Some(m) => match outbox.push(m) {
+                            Err(Full) => return gave_up("resend buffer full"),
+                            Ok(Some(om)) => {
+                                if tx.try_send(om).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => unreachable!("connected"),
+                        },
+                    },
+                    m = stream.message() => match m {
+                        Ok(Some(proto::SchedulerMsg { msg: Some(sm) })) => match sm {
+                            proto::scheduler_msg::Msg::Ack(a) => {
+                                outbox.on_ack(a.seq);
+                                if input_done && outbox.is_drained() {
+                                    return End::Done;
+                                }
+                            }
+                            proto::scheduler_msg::Msg::Cancel(c) => match reaction(&c) {
+                                Reaction::CancelTask { grace_ms } => {
+                                    let _ = cancels.send(grace_ms);
+                                }
+                                Reaction::Exit { code, why } => {
+                                    return End::Exit { code, why: why.to_string() };
+                                }
+                                Reaction::Reconnect => break,
+                            },
+                        },
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    },
+                }
+            }
+        }
+        outbox.disconnect();
+        match rc.next_delay_ms(now()) {
+            None => return gave_up("reconnect deadline passed"),
+            Some(d) => tokio::time::sleep(std::time::Duration::from_millis(d as u64)).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +487,167 @@ mod tests {
         assert_eq!(c(CancelReason::Unspecified), Reaction::Reconnect);
         for code in [EXIT_PROTOCOL, EXIT_SUPERSEDED, EXIT_GAVE_UP] {
             assert_ne!(code, 0);
+        }
+    }
+
+    mod over_tonic {
+        use super::super::*;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        type Out = tokio::sync::mpsc::Sender<Result<proto::SchedulerMsg, tonic::Status>>;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            /// Apply the first terminal, then drop the stream before acking it.
+            DropFirstTerminal,
+            /// Answer Hello with Cancel{SUPERSEDED}.
+            Supersede,
+        }
+
+        struct Fake {
+            mode: Mode,
+            /// (connection, seq) of every terminal applied.
+            applied: Arc<Mutex<Vec<(usize, u32)>>>,
+            conns: Arc<Mutex<usize>>,
+        }
+
+        fn send(out: &Out, m: proto::scheduler_msg::Msg) {
+            let _ = out.try_send(Ok(proto::SchedulerMsg { msg: Some(m) }));
+        }
+
+        #[tonic::async_trait]
+        impl proto::operator_control_server::OperatorControl for Fake {
+            type SessionStream =
+                tokio_stream::wrappers::ReceiverStream<Result<proto::SchedulerMsg, tonic::Status>>;
+            async fn session(
+                &self,
+                req: tonic::Request<tonic::Streaming<OperatorMsg>>,
+            ) -> Result<tonic::Response<Self::SessionStream>, tonic::Status> {
+                let (out, rx) = tokio::sync::mpsc::channel(64);
+                let conn = {
+                    let mut c = self.conns.lock().unwrap();
+                    *c += 1;
+                    *c
+                };
+                let (mode, applied) = (self.mode, Arc::clone(&self.applied));
+                let mut inbound = req.into_inner();
+                tokio::spawn(async move {
+                    while let Ok(Some(m)) = inbound.message().await {
+                        match (&m.msg, mode) {
+                            (Some(Msg::Hello(_)), Mode::Supersede) => send(
+                                &out,
+                                proto::scheduler_msg::Msg::Cancel(proto::Cancel {
+                                    reason: CancelReason::Superseded as i32,
+                                    grace_ms: 0,
+                                }),
+                            ),
+                            (Some(Msg::Succeeded(_) | Msg::Failed(_)), _) => {
+                                applied.lock().unwrap().push((conn, m.seq));
+                                if conn == 1 {
+                                    return; // applied, never acked
+                                }
+                                send(
+                                    &out,
+                                    proto::scheduler_msg::Msg::Ack(proto::Ack { seq: m.seq }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+        }
+
+        async fn serve(mode: Mode) -> (String, Arc<Mutex<Vec<(usize, u32)>>>) {
+            let applied = Arc::new(Mutex::new(Vec::new()));
+            let fake = Fake {
+                mode,
+                applied: Arc::clone(&applied),
+                conns: Arc::new(Mutex::new(0)),
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(proto::operator_control_server::OperatorControlServer::new(
+                        fake,
+                    ))
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            (format!("http://{addr}"), applied)
+        }
+
+        async fn run(url: String, msgs: Vec<Msg>, orphan: Duration) -> End {
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            let (ctx, _crx) = tokio::sync::mpsc::unbounded_channel();
+            let d = tokio::spawn(drive(url, hello(), rx, ctx, orphan));
+            for m in msgs {
+                tx.send(m).await.unwrap();
+            }
+            drop(tx);
+            tokio::time::timeout(Duration::from_secs(10), d)
+                .await
+                .expect("drive finished")
+                .unwrap()
+        }
+
+        /// Livia 036.4: the server applies the terminal and the stream dies
+        /// before the ack, so the reconnect really resends a seq already
+        /// applied. The client resends it (the core dedupes) and ends Done
+        /// once the new connection acks it.
+        #[tokio::test]
+        async fn a_terminal_applied_but_not_acked_is_resent() {
+            let (url, applied) = serve(Mode::DropFirstTerminal).await;
+            let end = run(
+                url,
+                vec![started(), succeeded("{}")],
+                Duration::from_secs(5),
+            )
+            .await;
+            assert_eq!(end, End::Done);
+            assert_eq!(*applied.lock().unwrap(), vec![(1, 3), (2, 3)]);
+        }
+
+        #[tokio::test]
+        async fn superseded_exits_with_its_own_code() {
+            let (url, _) = serve(Mode::Supersede).await;
+            let end = run(url, vec![started()], Duration::from_secs(5)).await;
+            assert!(
+                matches!(
+                    end,
+                    End::Exit {
+                        code: EXIT_SUPERSEDED,
+                        ..
+                    }
+                ),
+                "{end:?}"
+            );
+        }
+
+        /// Livia 036.2: a server that never comes back ends the operator once
+        /// orphan_timeout has passed in total.
+        #[tokio::test]
+        async fn a_server_that_never_comes_back_gives_up() {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            drop(l);
+            let t = std::time::Instant::now();
+            let end = run(url, vec![started()], Duration::from_millis(500)).await;
+            assert!(
+                matches!(
+                    end,
+                    End::Exit {
+                        code: EXIT_GAVE_UP,
+                        ..
+                    }
+                ),
+                "{end:?}"
+            );
+            assert!(t.elapsed() < Duration::from_secs(5));
         }
     }
 }
