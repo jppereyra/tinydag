@@ -67,7 +67,9 @@ pub enum Input {
     /// `Exited`), so its dispatch slot is free. An accepted terminal settles the
     /// verdict but keeps the slot until this arrives. Idempotent: a second or
     /// stray one is counted ([`Core::stray_releases`]) and changes nothing.
-    /// The driver feeds it right after the attempt's terminal, never before.
+    /// Commutes with the terminal (Sibilla 016): one for a still-live attempt
+    /// frees the slot at once (the process is gone) and the terminal, when it
+    /// comes, holds nothing. Any order of {terminal, Released} ends the same.
     Released {
         task: Handle,
         attempt: u64,
@@ -281,6 +283,9 @@ pub struct Core {
     budget: u32,
     in_use: u32,
     releasing: std::collections::BTreeSet<(u32, u32, u64)>,
+    /// Live attempts whose `Released` came before their terminal: slot already
+    /// freed, the terminal then holds nothing (and removes the entry).
+    released_early: std::collections::BTreeSet<(u32, u32, u64)>,
     stray_releases: u64,
     last_now: i64,
     clock_steps_back: u64,
@@ -299,6 +304,7 @@ impl Core {
             budget: u32::MAX,
             in_use: 0,
             releasing: std::collections::BTreeSet::new(),
+            released_early: std::collections::BTreeSet::new(),
             stray_releases: 0,
             last_now: 0,
             clock_steps_back: 0,
@@ -359,7 +365,9 @@ impl Core {
             } => self.task_failed(task, attempt, error, now, effects),
             Input::Cancel { run_id } => self.cancel(run_id, now, effects),
             Input::Released { task, attempt } => {
-                if self.releasing.remove(&(task.idx, task.generation, attempt)) {
+                let k = (task.idx, task.generation, attempt);
+                let live = matches!(self.in_flight(task, attempt), Ok(Some(_)));
+                if self.releasing.remove(&k) || (live && self.released_early.insert(k)) {
                     self.in_use -= 1;
                 } else {
                     self.stray_releases += 1;
@@ -710,6 +718,9 @@ impl Core {
     /// `Released` for this attempt (read before the row moves on to a retry).
     fn hold_slot(&mut self, t: Handle) {
         let attempt = self.tables.task(t).expect("live").attempt;
+        if self.released_early.remove(&(t.idx, t.generation, attempt)) {
+            return; // the process was gone first: its slot is already free
+        }
         let fresh = self.releasing.insert((t.idx, t.generation, attempt));
         debug_assert!(fresh, "one terminal per attempt");
     }
@@ -1098,6 +1109,11 @@ impl Core {
     }
 
     /// `Released` inputs that matched no held slot (duplicates and strays).
+    /// Live attempts released before their terminal.
+    pub fn released_early(&self) -> usize {
+        self.released_early.len()
+    }
+
     pub fn stray_releases(&self) -> u64 {
         self.stray_releases
     }
@@ -1701,6 +1717,45 @@ mod tests {
         step(&mut c, released(r[0].1, 1), 13);
         step(&mut c, released(r[0].1, 7), 14);
         assert_eq!((c.in_use, c.stray_releases()), (1, 2));
+    }
+
+    /// Sibilla 016 / Livia 017 test 4: {terminal, Released} commute. Both orders,
+    /// with duplicates, end in the same state; `in_use` is checked at each step.
+    #[test]
+    fn terminal_and_released_commute() {
+        type Step = fn(Handle, u64) -> Input;
+        let term: Step = |t, a| ok(t, a, 0);
+        let rel: Step = released;
+        let orders: [(&str, &[(Step, u32)]); 4] = [
+            ("terminal first", &[(term, 1), (rel, 0)]),
+            ("released first", &[(rel, 0), (term, 0)]),
+            ("released twice first", &[(rel, 0), (rel, 0), (term, 0)]),
+            ("both twice", &[(rel, 0), (term, 0), (term, 0), (rel, 0)]),
+        ];
+        let mut ends = Vec::new();
+        for (name, steps) in orders {
+            let mut c = Core::new(caps(8)).unwrap();
+            step(&mut c, Input::Register(dag_n("one", 1)), 1);
+            let d = dispatched(&step(&mut c, trig("one", 9), 10))[0];
+            assert_eq!(c.in_use, 1);
+            let mut verdict = None;
+            for (i, (f, in_use)) in steps.iter().enumerate() {
+                let fx = step_all(&mut c, f(d.1, d.2), 11 + i as i64);
+                verdict = verdict.or(finished(&fx).first().map(|x| x.1));
+                assert_eq!(c.in_use, *in_use, "{name}: step {i}");
+            }
+            assert_eq!(verdict, Some(RunOutcome::Succeeded), "{name}");
+            assert_eq!(
+                (c.releasing(), c.released_early()),
+                (0, 0),
+                "{name}: no entry left"
+            );
+            ends.push((c.in_use, c.runs.len()));
+        }
+        assert!(
+            ends.windows(2).all(|w| w[0] == w[1]),
+            "same end state: {ends:?}"
+        );
     }
 
     /// Livia 012: `Released` after the run finished and its rows were freed frees
